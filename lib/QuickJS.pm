@@ -174,8 +174,9 @@ sub new {
 
     weaken $GlobalRef;
 
-    $duk->perl_push_c_function( $self->{finalizer}, 1 );
-    $duk->put_global_string('perlFinalizer');
+    # TODO: Implement perl_push_c_function in XS
+    # $duk->perl_push_c_function( $self->{finalizer}, 1 );
+    # $duk->put_global_string('perlFinalizer');
 
     return $self;
 }

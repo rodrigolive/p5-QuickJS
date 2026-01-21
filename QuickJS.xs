@@ -75,6 +75,52 @@ static int normalize_index(pTHX_ perl_qjs_s *pqjs, int idx) {
 /* Helper: Convert JSValue to Perl SV */
 static SV* jsvalue_to_sv(pTHX_ perl_qjs_s *pqjs, JSValue val);
 
+/* Forward declaration for sv_to_jsvalue */
+static JSValue sv_to_jsvalue(pTHX_ perl_qjs_s *pqjs, SV *sv);
+
+/* Callback handler for Perl functions called from JavaScript */
+static JSValue perl_callback_handler(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
+    dTHX;
+
+    /* Extract the SV pointer from func_data */
+    SV *cb_sv = (SV*) JS_VALUE_GET_PTR(func_data[0]);
+
+    /* Convert JS arguments to Perl SVs */
+    dSP;
+    ENTER;
+    SAVETMPS;
+
+    PUSHMARK(SP);
+    for (int i = 0; i < argc; i++) {
+        perl_qjs_s *pqjs = (perl_qjs_s*) JS_GetContextOpaque(ctx);
+        SV *arg = jsvalue_to_sv(aTHX_ pqjs, argv[i]);
+        XPUSHs(sv_2mortal(arg));
+    }
+    PUTBACK;
+
+    /* Call the Perl function */
+    int count = call_sv(cb_sv, G_SCALAR | G_EVAL);
+
+    SPAGAIN;
+
+    JSValue result = JS_UNDEFINED;
+    if (SvTRUE(ERRSV)) {
+        /* Error occurred */
+        result = JS_ThrowInternalError(ctx, "%s", SvPV_nolen(ERRSV));
+    } else if (count > 0) {
+        /* Convert return value to JS */
+        SV *ret = POPs;
+        perl_qjs_s *pqjs = (perl_qjs_s*) JS_GetContextOpaque(ctx);
+        result = sv_to_jsvalue(aTHX_ pqjs, ret);
+    }
+
+    PUTBACK;
+    FREETMPS;
+    LEAVE;
+
+    return result;
+}
+
 /* Helper: Convert Perl SV to JSValue */
 static JSValue sv_to_jsvalue(pTHX_ perl_qjs_s *pqjs, SV *sv) {
     if (!SvOK(sv)) {
@@ -126,13 +172,16 @@ static JSValue sv_to_jsvalue(pTHX_ perl_qjs_s *pqjs, SV *sv) {
         /* Code ref */
         if (SvTYPE(rv) == SVt_PVCV) {
             /* Store callback in hash, keyed by address */
+            /* Increment refcount so the CV isn't freed while we hold a reference */
             char key[32];
             snprintf(key, sizeof(key), "%p", (void*)sv);
+            /* hv_store takes ownership, so we increment refcount */
             (void)hv_store(pqjs->callbacks, key, strlen(key), SvREFCNT_inc(sv), 0);
 
             /* Create JS function that calls back to Perl */
-            /* For now, return a placeholder - proper callback implementation needed */
-            return JS_NewObject(pqjs->ctx);
+            /* Store the SV pointer in func_data so callback can access it */
+            JSValue func_data = JS_MKPTR(JS_TAG_INT, (void*)sv);
+            return JS_NewCFunctionData(pqjs->ctx, perl_callback_handler, 0, 0, 1, &func_data);
         }
     }
 
@@ -171,18 +220,17 @@ static SV* jsvalue_to_sv_impl(pTHX_ perl_qjs_s *pqjs, JSValue val, HV *seen) {
 
         case JS_TAG_BOOL: {
             int bval = JS_VALUE_GET_BOOL(val);
-            SV *sv = newSViv(bval);
-            return sv_2mortal(sv);
+            return newSViv(bval);
         }
 
         case JS_TAG_INT: {
             int ival = JS_VALUE_GET_INT(val);
-            return sv_2mortal(newSViv(ival));
+            return newSViv(ival);
         }
 
         case JS_TAG_FLOAT64: {
             double dval = JS_VALUE_GET_FLOAT64(val);
-            return sv_2mortal(newSVnv(dval));
+            return newSVnv(dval);
         }
 
         case JS_TAG_STRING: {
@@ -192,7 +240,7 @@ static SV* jsvalue_to_sv_impl(pTHX_ perl_qjs_s *pqjs, JSValue val, HV *seen) {
             SV *sv = newSVpvn(str, len);
             SvUTF8_on(sv);
             JS_FreeCString(pqjs->ctx, str);
-            return sv_2mortal(sv);
+            return sv;
         }
 
         case JS_TAG_OBJECT: {
@@ -218,11 +266,12 @@ static SV* jsvalue_to_sv_impl(pTHX_ perl_qjs_s *pqjs, JSValue val, HV *seen) {
                 for (uint32_t i = 0; i < len; i++) {
                     JSValue elem = JS_GetPropertyUint32(pqjs->ctx, val, i);
                     SV *sv = jsvalue_to_sv_impl(aTHX_ pqjs, elem, seen);
-                    av_store(av, i, SvREFCNT_inc(sv));
+                    /* av_store takes ownership of the SV */
+                    av_store(av, i, sv);
                     JS_FreeValue(pqjs->ctx, elem);
                 }
 
-                return sv_2mortal(newRV_noinc((SV*)av));
+                return newRV_noinc((SV*)av);
             }
 
             /* Regular object */
@@ -238,7 +287,8 @@ static SV* jsvalue_to_sv_impl(pTHX_ perl_qjs_s *pqjs, JSValue val, HV *seen) {
 
                     JSValue prop_val = JS_GetProperty(pqjs->ctx, val, props[i].atom);
                     SV *sv = jsvalue_to_sv_impl(aTHX_ pqjs, prop_val, seen);
-                    (void)hv_store(hv, key, key_len, SvREFCNT_inc(sv), 0);
+                    /* hv_store takes ownership of the SV */
+                    (void)hv_store(hv, key, key_len, sv, 0);
 
                     JS_FreeCString(pqjs->ctx, key);
                     JS_FreeValue(pqjs->ctx, key_val);
@@ -248,7 +298,7 @@ static SV* jsvalue_to_sv_impl(pTHX_ perl_qjs_s *pqjs, JSValue val, HV *seen) {
                 js_free(pqjs->ctx, props);
             }
 
-            return sv_2mortal(newRV_noinc((SV*)hv));
+            return newRV_noinc((SV*)hv);
         }
 
         default:
@@ -316,6 +366,9 @@ perl_qjs_new(classname, max_memory, timeout)
         pqjs->stack_size = 0;
         pqjs->stack_capacity = 0;
         pqjs->callbacks = newHV();
+
+        /* Set context opaque so callbacks can find pqjs */
+        JS_SetContextOpaque(pqjs->ctx, pqjs);
 
         SV *obj = newSV(0);
         sv_setiv(obj, PTR2IV(pqjs));
@@ -1207,6 +1260,7 @@ perl_push_c_function(self, callback, nargs)
         perl_qjs_s *pqjs = get_qjs(aTHX_ self);
         char key[32];
         snprintf(key, sizeof(key), "%p", (void*)callback);
+        /* hv_store takes ownership, so we increment refcount */
         (void)hv_store(pqjs->callbacks, key, strlen(key), SvREFCNT_inc(callback), 0);
 
         /* Push placeholder function */
