@@ -1,0 +1,9 @@
+Revision history for Perl extension QuickJS.
+
+0.0.1  2024-01-21
+    - Initial release
+    - Duktape-compatible API on top of QuickJS engine
+    - Full JavaScript ES2020+ support
+    - Support for timeouts and memory limits
+    - Buffer support (via ArrayBuffer shim)
+    - Full type conversion between Perl and JavaScript

@@ -1,0 +1,17 @@
+Makefile
+Makefile.old
+blib/
+pm_to_blib
+*.o
+*.a
+*.so
+*.dylib
+*.bs
+MYMETA.*
+QuickJS.c
+.agent/
+_build/
+Build
+*.bak
+*~
+*.swp

@@ -1,0 +1,54 @@
+QuickJS - Perl interface to QuickJS JavaScript engine (Duktape-compatible API)
+
+DESCRIPTION
+
+QuickJS implements a Duktape-compatible API on top of the QuickJS JavaScript
+engine via JavaScript::QuickJS. This module provides drop-in compatibility
+with JavaScript::Duktape, using the faster and more modern QuickJS engine
+(ES2020+ support).
+
+SYNOPSIS
+
+    use QuickJS;
+
+    ## create new js context
+    my $js = QuickJS->new();
+
+    # set function to be used from javascript land
+    $js->set('write' => sub {
+        print $_[0], "\n";
+    });
+
+    $js->eval(qq{
+        (function(){
+            for (var i = 0; i < 100; i++){
+                write(i);
+            }
+        })();
+    });
+
+INSTALLATION
+
+To install this module, run the following commands:
+
+    perl Makefile.PL
+    make
+    make test
+    make install
+
+DEPENDENCIES
+
+    JavaScript::QuickJS >= 0.18
+    Exporter
+    Carp
+    Scalar::Util
+    Data::Dumper
+
+AUTHOR
+
+Rodrigo Gonzalez (RODRIGO)
+
+LICENSE
+
+This library is free software; you can redistribute it and/or modify it
+under the same terms as Perl itself.
