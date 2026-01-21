@@ -6,8 +6,9 @@ use Data::Dumper;
 use Scalar::Util qw( weaken blessed );
 our $VERSION = '0.0.1';
 
-# Use JavaScript::QuickJS as the backend engine
-use JavaScript::QuickJS;
+# Load our XS module
+use XSLoader;
+XSLoader::load('QuickJS', $VERSION);
 
 # For proper boolean handling
 my $HAS_TYPES_SERIALISER = eval { require Types::Serialiser; 1; };
@@ -155,25 +156,12 @@ sub new {
 
     my $self  = bless {}, $class;
 
-    # Create the underlying JavaScript::QuickJS instance
-    my @config_opts;
-    push @config_opts, memory_limit => $max_memory if $max_memory;
-
-    my $qjs = JavaScript::QuickJS->new(preserve_types => 1)->helpers();
-    $qjs->configure(@config_opts) if @config_opts;
-
-    # Store the QuickJS instance
-    $self->{qjs} = $qjs;
-
-    # Create the Vm wrapper
-    my $duk = $self->{duk} = QuickJS::Vm->_new($qjs, $timeout, $max_memory);
+    # Create the Vm (XS context)
+    my $duk = $self->{duk} = QuickJS::Vm::perl_qjs_new('QuickJS::Vm', $max_memory || 0, $timeout || 0);
 
     $self->{pid} = $$;
     $self->{max_memory} = $max_memory;
     $self->{timeout} = $timeout;
-
-    # Initialize Buffer shim in JavaScript
-    $self->_init_buffer_shim();
 
     # Initialize global stash
     $duk->{global_stash} = {};
@@ -444,7 +432,7 @@ sub _set_global_temp {
     my ($self, $name, $val) = @_;
     my $qjs = $self->{qjs};
 
-    # Convert Perl value to something JavaScript::QuickJS can handle
+    # Convert Perl value to something QuickJS can handle
     my $converted = $self->_perl_to_js($val);
 
     # Check if the value is a complex object that might contain null markers
@@ -580,13 +568,13 @@ sub _js_to_perl {
         }
         return $hash;
     }
-    elsif ($ref eq 'JavaScript::QuickJS::Boolean') {
+    elsif ($ref eq 'QuickJS::Bool') {
         return $val ? QuickJS::Bool::true() : QuickJS::Bool::false();
     }
-    elsif ($ref eq 'JavaScript::QuickJS::Null') {
+    elsif ($ref eq 'QuickJS::NULL') {
         return QuickJS::NULL::null();
     }
-    elsif ($ref eq 'JavaScript::QuickJS::Function') {
+    elsif ($ref eq 'QuickJS::Function') {
         # Wrap JS function for Perl
         return sub {
             my @args = map { $self->_perl_to_js($_) } @_;
@@ -594,7 +582,7 @@ sub _js_to_perl {
             return $self->_js_to_perl($result, {});
         };
     }
-    elsif ($ref =~ /^JavaScript::QuickJS::/) {
+    elsif ($ref =~ /^QuickJS::/) {
         # Other JS objects - convert to hash if possible
         return $val;
     }
@@ -786,7 +774,7 @@ sub get_type {
     return QuickJS::DUK_TYPE_BOOLEAN if $ref eq 'QuickJS::Bool' || $ref eq 'boolean';
     return QuickJS::DUK_TYPE_BUFFER if $ref eq 'QuickJS::Buffer';
     return QuickJS::DUK_TYPE_POINTER if $ref eq 'QuickJS::Pointer';
-    return QuickJS::DUK_TYPE_OBJECT if $ref eq 'HASH' || $ref eq 'ARRAY' || $ref eq 'CODE' || $ref =~ /^JavaScript::QuickJS::/;
+    return QuickJS::DUK_TYPE_OBJECT if $ref eq 'HASH' || $ref eq 'ARRAY' || $ref eq 'CODE' || $ref =~ /^QuickJS::/;
 
     # Scalar - check if number or string
     if (!$ref) {
@@ -831,7 +819,7 @@ sub get_boolean {
 sub is_function {
     my ($self, $idx) = @_;
     my $val = $self->_get_stack_val($idx);
-    return ref $val eq 'CODE' || ref $val eq 'JavaScript::QuickJS::Function';
+    return ref $val eq 'CODE' || ref $val eq 'QuickJS::Function';
 }
 
 sub is_array {
@@ -992,7 +980,7 @@ sub peval_string {
         my $err = "$@";
         chomp $err;
         # Check for raw value throw marker (from JSThrow in callbacks)
-        # JavaScript::QuickJS wraps die values in Error objects: "Error: __JSTHROW_RAW__<value>"
+        # QuickJS wraps die values in Error objects: "Error: __JSTHROW_RAW__<value>"
         if ($err =~ /^(?:Error: )?__JSTHROW_RAW__(.*)$/s) {
             push @{$self->{stack}}, $1;
             return 1;  # Error (with raw value)
@@ -1046,7 +1034,7 @@ sub _convert_arg_for_js {
         return $$arg ? \1 : \0;
     }
     elsif ($ref eq 'CODE') {
-        # CODE refs - let JavaScript::QuickJS handle them
+        # CODE refs - let QuickJS handle them
         return $arg;
     }
     elsif ($ref eq 'QuickJS::FuncWrapper') {
@@ -1328,7 +1316,7 @@ sub put_global_string {
     my $val = CORE::pop @{$self->{stack}};
     my $qjs = $self->{qjs};
 
-    # Convert FuncWrapper to a callable CODE ref for JavaScript::QuickJS
+    # Convert FuncWrapper to a callable CODE ref for QuickJS
     if (ref $val eq 'QuickJS::FuncWrapper') {
         my $func_obj = $val;
         my $wrapper = sub {
@@ -1409,12 +1397,12 @@ sub _js_arg_to_stack {
     if ($ref eq 'HASH' && $arg->{__quickjs_null__}) {
         return QuickJS::NULL::null();
     }
-    # Convert JavaScript::QuickJS::Null
-    if ($ref eq 'JavaScript::QuickJS::Null') {
+    # Convert QuickJS::NULL
+    if ($ref eq 'QuickJS::NULL') {
         return QuickJS::NULL::null();
     }
-    # Convert JavaScript::QuickJS::Boolean
-    if ($ref eq 'JavaScript::QuickJS::Boolean') {
+    # Convert QuickJS::Bool
+    if ($ref eq 'QuickJS::Bool') {
         return $arg ? QuickJS::Bool::true() : QuickJS::Bool::false();
     }
 
@@ -2055,8 +2043,8 @@ sub _convert_js_to_perl {
 
     my $ref = ref $val;
 
-    # Convert JavaScript::QuickJS::Function to CODE ref
-    if ($ref eq 'JavaScript::QuickJS::Function') {
+    # Convert QuickJS::Function to CODE ref
+    if ($ref eq 'QuickJS::Function') {
         my $func = $val;
         return sub {
             my @args = @_;
@@ -2270,7 +2258,7 @@ package QuickJS::Util;
         # Handle 'new' method specially
         if ($method eq 'new') {
             my $qjs = $self->{qjs} || $duk->{qjs};
-            if ($qjs && ref $obj eq 'JavaScript::QuickJS::Function') {
+            if ($qjs && ref $obj eq 'QuickJS::Function') {
                 # Call constructor using JavaScript 'new' keyword
                 # Store the result in a global to preserve prototype methods
                 my $obj_id = "__jsobj_" . int(rand(999999)) . "_$$";
@@ -2401,7 +2389,7 @@ package QuickJS::Util;
         }
 
         # If it's a function, call it or return wrapped
-        if (ref $val eq 'CODE' || (blessed $val && ref $val eq 'JavaScript::QuickJS::Function')) {
+        if (ref $val eq 'CODE' || (blessed $val && ref $val eq 'QuickJS::Function')) {
             if (@args) {
                 # Remove NOARGS marker
                 shift @args if ref $args[0] eq 'NOARGS';
@@ -2459,7 +2447,7 @@ package QuickJS::Util;
         my $js_ref = $options->{_js_ref};
 
         # Check if it's a function
-        if (ref $value eq 'CODE' || ref $value eq 'JavaScript::QuickJS::Function') {
+        if (ref $value eq 'CODE' || ref $value eq 'QuickJS::Function') {
             return bless {
                 duk       => $duk,
                 heapptr   => $heapptr,

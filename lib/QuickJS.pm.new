@@ -1,0 +1,339 @@
+package QuickJS;
+use strict;
+use warnings;
+use Carp;
+use Data::Dumper;
+use Scalar::Util qw( weaken blessed );
+use XSLoader;
+
+our $VERSION = '0.01';
+XSLoader::load('QuickJS', $VERSION);
+
+# For proper boolean handling
+my $HAS_TYPES_SERIALISER = eval { require Types::Serialiser; 1; };
+my $JS_TRUE  = $HAS_TYPES_SERIALISER ? Types::Serialiser::true()  : \1;
+my $JS_FALSE = $HAS_TYPES_SERIALISER ? Types::Serialiser::false() : \0;
+
+my $GlobalRef = {};
+
+my $THIS;
+my $isNew  = bless [], "NEW";
+my $HEAP   = bless [], "HEAP";
+my $DUK    = bless [], "DUK";
+my $NOARGS = bless [], "NOARGS";
+
+use base qw/Exporter/;
+our @EXPORT = qw (
+  DUK_TYPE_NONE
+  DUK_TYPE_UNDEFINED
+  DUK_TYPE_NULL
+  DUK_TYPE_BOOLEAN
+  DUK_TYPE_NUMBER
+  DUK_TYPE_STRING
+  DUK_TYPE_OBJECT
+  DUK_TYPE_BUFFER
+  DUK_TYPE_POINTER
+  DUK_TYPE_LIGHTFUNC
+  DUK_ENUM_INCLUDE_NONENUMERABLE
+  DUK_ENUM_INCLUDE_HIDDEN
+  DUK_ENUM_INCLUDE_SYMBOLS
+  DUK_ENUM_EXCLUDE_STRINGS
+  DUK_ENUM_INCLUDE_INTERNAL
+  DUK_ENUM_OWN_PROPERTIES_ONLY
+  DUK_ENUM_ARRAY_INDICES_ONLY
+  DUK_ENUM_SORT_ARRAY_INDICES
+  DUK_ENUM_NO_PROXY_BEHAVIOR
+  DUK_TYPE_MASK_NONE
+  DUK_TYPE_MASK_UNDEFINED
+  DUK_TYPE_MASK_NULL
+  DUK_TYPE_MASK_BOOLEAN
+  DUK_TYPE_MASK_NUMBER
+  DUK_TYPE_MASK_STRING
+  DUK_TYPE_MASK_OBJECT
+  DUK_TYPE_MASK_BUFFER
+  DUK_TYPE_MASK_POINTER
+  DUK_TYPE_MASK_LIGHTFUNC
+  DUK_TYPE_MASK_THROW
+  DUK_COMPILE_EVAL
+  DUK_COMPILE_FUNCTION
+  DUK_COMPILE_STRICT
+  DUK_COMPILE_SAFE
+  DUK_COMPILE_NORESULT
+  DUK_COMPILE_NOSOURCE
+  DUK_COMPILE_STRLEN
+  DUK_DEFPROP_WRITABLE
+  DUK_DEFPROP_ENUMERABLE
+  DUK_DEFPROP_CONFIGURABLE
+  DUK_DEFPROP_HAVE_WRITABLE
+  DUK_DEFPROP_HAVE_ENUMERABLE
+  DUK_DEFPROP_HAVE_CONFIGURABLE
+  DUK_DEFPROP_HAVE_VALUE
+  DUK_DEFPROP_HAVE_GETTER
+  DUK_DEFPROP_HAVE_SETTER
+  DUK_DEFPROP_FORCE
+  DUK_VARARGS
+  null
+  true
+  false
+  _
+  this
+);
+
+##constants
+use constant {
+    DUK_TYPE_NONE      => 0,
+    DUK_TYPE_UNDEFINED => 1,
+    DUK_TYPE_NULL      => 2,
+    DUK_TYPE_BOOLEAN   => 3,
+    DUK_TYPE_NUMBER    => 4,
+    DUK_TYPE_STRING    => 5,
+    DUK_TYPE_OBJECT    => 6,
+    DUK_TYPE_BUFFER    => 7,
+    DUK_TYPE_POINTER   => 8,
+    DUK_TYPE_LIGHTFUNC => 9,
+
+    DUK_TYPE_MASK_NONE      => ( 1 << 0 ),
+    DUK_TYPE_MASK_UNDEFINED => ( 1 << 1 ),
+    DUK_TYPE_MASK_NULL      => ( 1 << 2 ),
+    DUK_TYPE_MASK_BOOLEAN   => ( 1 << 3 ),
+    DUK_TYPE_MASK_NUMBER    => ( 1 << 4 ),
+    DUK_TYPE_MASK_STRING    => ( 1 << 5 ),
+    DUK_TYPE_MASK_OBJECT    => ( 1 << 6 ),
+    DUK_TYPE_MASK_BUFFER    => ( 1 << 7 ),
+    DUK_TYPE_MASK_POINTER   => ( 1 << 8 ),
+    DUK_TYPE_MASK_LIGHTFUNC => ( 1 << 9 ),
+    DUK_TYPE_MASK_THROW     => ( 1 << 10 ),
+
+    # Enumeration flags for duk_enum()
+    DUK_ENUM_INCLUDE_NONENUMERABLE => ( 1 << 0 ),
+    DUK_ENUM_INCLUDE_HIDDEN        => ( 1 << 1 ),
+    DUK_ENUM_INCLUDE_SYMBOLS       => ( 1 << 2 ),
+    DUK_ENUM_EXCLUDE_STRINGS       => ( 1 << 3 ),
+    DUK_ENUM_OWN_PROPERTIES_ONLY   => ( 1 << 4 ),
+    DUK_ENUM_ARRAY_INDICES_ONLY    => ( 1 << 5 ),
+    DUK_ENUM_SORT_ARRAY_INDICES    => ( 1 << 6 ),
+    DUK_ENUM_NO_PROXY_BEHAVIOR     => ( 1 << 7 ),
+    DUK_ENUM_INCLUDE_INTERNAL      => ( 1 << 1 ),
+
+    DUK_COMPILE_EVAL     => ( 1 << 3 ),
+    DUK_COMPILE_FUNCTION => ( 1 << 4 ),
+    DUK_COMPILE_STRICT   => ( 1 << 5 ),
+    DUK_COMPILE_SAFE     => ( 1 << 6 ),
+    DUK_COMPILE_NORESULT => ( 1 << 7 ),
+    DUK_COMPILE_NOSOURCE => ( 1 << 8 ),
+    DUK_COMPILE_STRLEN   => ( 1 << 9 ),
+
+    #Flags for duk_def_prop() and its variants
+    DUK_DEFPROP_WRITABLE          => ( 1 << 0 ),
+    DUK_DEFPROP_ENUMERABLE        => ( 1 << 1 ),
+    DUK_DEFPROP_CONFIGURABLE      => ( 1 << 2 ),
+    DUK_DEFPROP_HAVE_WRITABLE     => ( 1 << 3 ),
+    DUK_DEFPROP_HAVE_ENUMERABLE   => ( 1 << 4 ),
+    DUK_DEFPROP_HAVE_CONFIGURABLE => ( 1 << 5 ),
+    DUK_DEFPROP_HAVE_VALUE        => ( 1 << 6 ),
+    DUK_DEFPROP_HAVE_GETTER       => ( 1 << 7 ),
+    DUK_DEFPROP_HAVE_SETTER       => ( 1 << 8 ),
+    DUK_DEFPROP_FORCE             => ( 1 << 9 ),
+    DUK_VARARGS                   => -1
+};
+
+sub new {
+    my $class = shift;
+    my %options = @_;
+
+    my $max_memory = $options{max_memory} || 0;
+    my $timeout    = $options{timeout} || 0;
+
+    if ($timeout){
+        croak "timeout option must be a number" unless _is_number( $timeout );
+    }
+
+    if ( $max_memory ){
+        croak "max_memory option must be a number" unless _is_number( $max_memory );
+        croak "max_memory must be at least 256k (256 * 1024)" if $max_memory < 256 * 1024;
+    }
+
+    my $self  = bless {}, $class;
+
+    # Create VM via XS - perl_qjs_new returns a blessed QuickJS::Vm object
+    my $duk = $self->{duk} = QuickJS::Vm->perl_qjs_new($max_memory, $timeout);
+
+    $self->{pid} = $$;
+    $self->{max_memory} = $max_memory;
+
+    # Initialize global stash 'PerlGlobalStash'
+    # this will be used to store some perl refs
+    $duk->push_global_stash();
+    $duk->push_object();
+    $duk->put_prop_string( -2, "PerlGlobalStash" );
+    $duk->pop();
+
+    $THIS = bless { duk => $duk, heapptr => 0 }, "QuickJS::Object";
+
+    ##finalizer method
+    $self->{finalizer} = sub {
+        my $ref = $duk->get_string(0);
+        delete $GlobalRef->{$ref};
+        return 1;
+    };
+
+    weaken $GlobalRef;
+
+    $duk->perl_push_function( $self->{finalizer}, 1 );
+    $duk->put_global_string('perlFinalizer');
+
+    return $self;
+}
+
+sub null                { $QuickJS::NULL::null; }
+sub true                { $QuickJS::Bool::true; }
+sub false               { $QuickJS::Bool::false }
+sub QuickJS::_          { $NOARGS }
+sub this                { $THIS }
+
+sub set {
+    my $self = shift;
+    my $name = shift;
+    my $val  = shift;
+    my $duk  = $self->vm;
+
+    if ( $name =~ /\./ ) {
+        my @props  = split /\./, $name;
+        my $last   = pop @props;
+        my $others = join '.', @props;
+
+        if ( $duk->peval_string($others) != 0 ) {
+            croak $others . " is not a javascript object ";
+        }
+
+        my $type = $duk->get_type(-1);
+        if ( $type != DUK_TYPE_OBJECT ) {
+            croak $others . " isn't an object";
+        }
+
+        $duk->push_string($last);
+        $duk->push_perl($val);
+        $duk->put_prop(-3);
+        $duk->pop();
+        return 1;
+    }
+
+    $duk->push_perl($val);
+    $duk->put_global_string($name);
+    return 1;
+}
+
+sub get {
+    my $self = shift;
+    my $name = shift;
+    my $duk  = $self->vm;
+    $duk->push_string($name);
+    if ( $duk->peval() != 0 ) {
+        croak $duk->last_error_string();
+    }
+    my $ret = $duk->to_perl(-1);
+    $duk->pop();
+    return $ret;
+}
+
+sub get_object {
+    my $self = shift;
+    my $name = shift;
+    my $duk  = $self->vm;
+    $duk->push_string($name);
+    if ( $duk->peval() != 0 ) {
+        croak $duk->last_error_string();
+    }
+    my $ret = $duk->to_perl_object(-1);
+    $duk->pop();
+    return $ret;
+}
+
+sub eval {
+    my $self   = shift;
+    my $string = shift;
+    my $duk    = $self->duk;
+
+    if ( $duk->peval_string($string) != 0 ) {
+        croak $duk->last_error_string();
+    }
+
+    return $duk->to_perl(-1);
+}
+
+sub vm  { shift->{duk}; }
+sub duk { shift->{duk}; }
+
+sub set_timeout {
+    my $self = shift;
+    $self->duk->set_timeout( shift );
+}
+
+sub resize_memory {
+    my $self = shift;
+    $self->duk->resize_memory( shift );
+}
+
+sub destroy {
+    local $@;
+    my $self = shift;
+    my $duk  = delete $self->{duk};
+    return if !$duk;
+    $duk->free_perl_qjs();
+    $duk->destroy_heap();
+}
+
+sub DESTROY {
+    my $self = shift;
+    if ( $self->{pid} && $self->{pid} == $$ ) {
+        $self->destroy();
+    }
+}
+
+sub _is_number {
+    my $val = shift;
+    return 0 unless defined $val;
+    return $val =~ /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+}
+
+# Package continues in next part for QuickJS::Vm and helper packages...
+
+1;
+
+__END__
+
+=head1 NAME
+
+QuickJS - Perl interface to QuickJS JavaScript engine with Duktape-compatible API
+
+=head1 SYNOPSIS
+
+    use QuickJS;
+
+    my $js = QuickJS->new();
+
+    # set function to be used from javascript land
+    $js->set('write' => sub {
+        print $_[0], "\n";
+    });
+
+    $js->eval(qq{
+        (function(){
+            for (var i = 0; i < 100; i++){
+                write(i);
+            }
+        })();
+    });
+
+=head1 DESCRIPTION
+
+QuickJS provides a Duktape-compatible API on top of the QuickJS JavaScript engine.
+
+This is a standalone implementation that directly binds to QuickJS C library.
+
+=head1 LICENSE
+
+This library is free software; you can redistribute it and/or modify
+it under the same terms as Perl itself.
+
+=cut

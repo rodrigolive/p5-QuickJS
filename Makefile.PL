@@ -1,6 +1,10 @@
 use strict;
 use warnings;
 use ExtUtils::MakeMaker;
+use File::Spec;
+
+my $libpath = File::Spec->catfile('quickjs', 'libquickjs.a');
+my @libs = ($^O eq 'MSWin32') ? () : qw(-lm -ldl);
 
 WriteMakefile(
     NAME             => 'QuickJS',
@@ -10,12 +14,14 @@ WriteMakefile(
     ABSTRACT         => 'Perl interface to QuickJS JavaScript engine (Duktape-compatible API)',
     MIN_PERL_VERSION => '5.010',
     PREREQ_PM        => {
-        'JavaScript::QuickJS' => '0.18',
         'Exporter'            => 0,
         'Carp'                => 0,
         'Scalar::Util'        => 0,
         'Data::Dumper'        => 0,
     },
+    INC              => '-I. -Iquickjs -Ieasyxs',
+    LIBS             => "@libs",
+    OBJECT           => join(' ', '$(BASEEXT)$(OBJ_EXT)', $libpath),
     TEST_REQUIRES    => {
         'Test::More'  => '0.96',
         'Test::Fatal' => '0.014',
@@ -39,3 +45,14 @@ WriteMakefile(
         },
     },
 );
+
+package MY;
+sub postamble {
+    my $libpath = File::Spec->catfile('quickjs', 'libquickjs.a');
+    return <<"MAKE_FRAG";
+
+$libpath:
+\t+\$(MAKE) -C quickjs libquickjs.a
+
+MAKE_FRAG
+}

@@ -3,9 +3,8 @@ QuickJS - Perl interface to QuickJS JavaScript engine (Duktape-compatible API)
 DESCRIPTION
 
 QuickJS implements a Duktape-compatible API on top of the QuickJS JavaScript
-engine via JavaScript::QuickJS. This module provides drop-in compatibility
-with JavaScript::Duktape, using the faster and more modern QuickJS engine
-(ES2020+ support).
+engine. This module provides drop-in compatibility with JavaScript::Duktape,
+using the faster and more modern QuickJS engine (ES2020+ support).
 
 SYNOPSIS
 
@@ -38,7 +37,6 @@ To install this module, run the following commands:
 
 DEPENDENCIES
 
-    JavaScript::QuickJS >= 0.18
     Exporter
     Carp
     Scalar::Util
