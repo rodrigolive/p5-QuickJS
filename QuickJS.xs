@@ -34,6 +34,7 @@ typedef struct {
     int stack_size;
     int stack_capacity;
     HV *callbacks;  /* Store Perl callbacks */
+    JSValue current_function;  /* Currently executing function */
 } perl_qjs_s;
 
 /* Helper: Get context from SV */
@@ -81,8 +82,9 @@ static JSValue sv_to_jsvalue(pTHX_ perl_qjs_s *pqjs, SV *sv);
 /* Callback handler for Perl functions called from JavaScript */
 static JSValue perl_callback_handler(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
     dTHX;
+    perl_qjs_s *pqjs = (perl_qjs_s*) JS_GetContextOpaque(ctx);
 
-    /* Extract the SV pointer from func_data */
+    /* Extract the SV pointer from func_data[0] */
     SV *cb_sv = (SV*) JS_VALUE_GET_PTR(func_data[0]);
 
     /* Convert JS arguments to Perl SVs */
@@ -92,7 +94,6 @@ static JSValue perl_callback_handler(JSContext *ctx, JSValueConst this_val, int 
 
     PUSHMARK(SP);
     for (int i = 0; i < argc; i++) {
-        perl_qjs_s *pqjs = (perl_qjs_s*) JS_GetContextOpaque(ctx);
         SV *arg = jsvalue_to_sv(aTHX_ pqjs, argv[i]);
         XPUSHs(sv_2mortal(arg));
     }
@@ -110,7 +111,6 @@ static JSValue perl_callback_handler(JSContext *ctx, JSValueConst this_val, int 
     } else if (count > 0) {
         /* Convert return value to JS */
         SV *ret = POPs;
-        perl_qjs_s *pqjs = (perl_qjs_s*) JS_GetContextOpaque(ctx);
         result = sv_to_jsvalue(aTHX_ pqjs, ret);
     }
 
@@ -411,6 +411,7 @@ perl_qjs_new(classname, max_memory, timeout)
         pqjs->stack_size = 0;
         pqjs->stack_capacity = 0;
         pqjs->callbacks = newHV();
+        pqjs->current_function = JS_UNDEFINED;
 
         /* Set context opaque so callbacks can find pqjs */
         JS_SetContextOpaque(pqjs->ctx, pqjs);
@@ -531,6 +532,42 @@ push_array(self)
     OUTPUT:
         RETVAL
 
+int
+push_c_function(self, cb, nargs)
+    SV *self
+    SV *cb
+    int nargs
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+
+        /* Store callback */
+        char key[32];
+        snprintf(key, sizeof(key), "%p", (void*)cb);
+        (void)hv_store(pqjs->callbacks, key, strlen(key), SvREFCNT_inc(cb), 0);
+
+        /* Create JS function - simple version with just callback pointer */
+        JSValue func_data = JS_MKPTR(JS_TAG_INT, (void*)cb);
+        JSValue func = JS_NewCFunctionData(pqjs->ctx, perl_callback_handler, nargs, 0, 1, &func_data);
+
+        /* Store the function so it can be pushed later with push_current_function */
+        pqjs->current_function = JS_DupValue(pqjs->ctx, func);
+
+        stack_push(aTHX_ pqjs, func);
+        RETVAL = pqjs->stack_size - 1;
+    OUTPUT:
+        RETVAL
+
+void
+push_current_function(self)
+    SV *self
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        if (!JS_IsUndefined(pqjs->current_function)) {
+            stack_push(aTHX_ pqjs, JS_DupValue(pqjs->ctx, pqjs->current_function));
+        } else {
+            stack_push(aTHX_ pqjs, JS_UNDEFINED);
+        }
+
 void
 pop(self)
     SV *self
@@ -607,6 +644,27 @@ get_number(self, idx)
         } else {
             double d;
             JS_ToFloat64(pqjs->ctx, &d, val);
+            RETVAL = d;
+        }
+    OUTPUT:
+        RETVAL
+
+double
+require_number(self, idx)
+    SV *self
+    int idx
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        JSValue val = stack_get(aTHX_ pqjs, idx);
+        if (JS_VALUE_GET_TAG(val) == JS_TAG_FLOAT64) {
+            RETVAL = JS_VALUE_GET_FLOAT64(val);
+        } else if (JS_VALUE_GET_TAG(val) == JS_TAG_INT) {
+            RETVAL = (double)JS_VALUE_GET_INT(val);
+        } else {
+            double d;
+            if (JS_ToFloat64(pqjs->ctx, &d, val) < 0) {
+                croak("Value at index %d is not a number", idx);
+            }
             RETVAL = d;
         }
     OUTPUT:
@@ -693,6 +751,29 @@ is_number(self, idx)
         JSValue val = stack_get(aTHX_ pqjs, idx);
         int tag = JS_VALUE_GET_TAG(val);
         RETVAL = (tag == JS_TAG_INT || tag == JS_TAG_FLOAT64);
+    OUTPUT:
+        RETVAL
+
+int
+is_error(self, idx)
+    SV *self
+    int idx
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        JSValue val = stack_get(aTHX_ pqjs, idx);
+        RETVAL = JS_IsError(pqjs->ctx, val);
+    OUTPUT:
+        RETVAL
+
+int
+get_error_code(self, idx)
+    SV *self
+    int idx
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        JSValue val = stack_get(aTHX_ pqjs, idx);
+        /* QuickJS doesn't have error codes like Duktape, return 1 for any error */
+        RETVAL = JS_IsError(pqjs->ctx, val) ? 1 : 0;
     OUTPUT:
         RETVAL
 
