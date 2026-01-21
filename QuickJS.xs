@@ -121,8 +121,10 @@ static JSValue perl_callback_handler(JSContext *ctx, JSValueConst this_val, int 
     return result;
 }
 
-/* Helper: Convert Perl SV to JSValue */
-static JSValue sv_to_jsvalue(pTHX_ perl_qjs_s *pqjs, SV *sv) {
+/* Helper: Convert Perl SV to JSValue (with cycle detection) */
+static JSValue sv_to_jsvalue_impl(pTHX_ perl_qjs_s *pqjs, SV *sv, HV *seen);
+
+static JSValue sv_to_jsvalue_impl(pTHX_ perl_qjs_s *pqjs, SV *sv, HV *seen) {
     if (!SvOK(sv)) {
         return JS_UNDEFINED;
     }
@@ -138,15 +140,34 @@ static JSValue sv_to_jsvalue(pTHX_ perl_qjs_s *pqjs, SV *sv) {
             }
         }
 
+        /* Check for cycles on arrays and hashes */
+        if (SvTYPE(rv) == SVt_PVAV || SvTYPE(rv) == SVt_PVHV) {
+            char key[32];
+            snprintf(key, sizeof(key), "%p", (void*)rv);
+
+            SV **cached = hv_fetch(seen, key, strlen(key), 0);
+            if (cached && *cached) {
+                /* Cycle detected, return the cached JSValue */
+                JSValue *ptr = (JSValue*) SvPVX(*cached);
+                return JS_DupValue(pqjs->ctx, *ptr);
+            }
+        }
+
         /* Array ref */
         if (SvTYPE(rv) == SVt_PVAV) {
             AV *av = (AV*)rv;
             JSValue arr = JS_NewArray(pqjs->ctx);
-            I32 len = av_len(av) + 1;
 
+            /* Store in seen hash BEFORE recursing */
+            char key[32];
+            snprintf(key, sizeof(key), "%p", (void*)rv);
+            SV *cache = newSVpv((char*)&arr, sizeof(JSValue));
+            (void)hv_store(seen, key, strlen(key), cache, 0);
+
+            I32 len = av_len(av) + 1;
             for (I32 i = 0; i < len; i++) {
                 SV **elem = av_fetch(av, i, 0);
-                JSValue jsval = elem ? sv_to_jsvalue(aTHX_ pqjs, *elem) : JS_UNDEFINED;
+                JSValue jsval = elem ? sv_to_jsvalue_impl(aTHX_ pqjs, *elem, seen) : JS_UNDEFINED;
                 JS_SetPropertyUint32(pqjs->ctx, arr, i, jsval);
             }
             return arr;
@@ -157,14 +178,20 @@ static JSValue sv_to_jsvalue(pTHX_ perl_qjs_s *pqjs, SV *sv) {
             HV *hv = (HV*)rv;
             JSValue obj = JS_NewObject(pqjs->ctx);
 
+            /* Store in seen hash BEFORE recursing */
+            char key[32];
+            snprintf(key, sizeof(key), "%p", (void*)rv);
+            SV *cache = newSVpv((char*)&obj, sizeof(JSValue));
+            (void)hv_store(seen, key, strlen(key), cache, 0);
+
             hv_iterinit(hv);
             HE *entry;
             while ((entry = hv_iternext(hv))) {
                 I32 keylen;
-                char *key = hv_iterkey(entry, &keylen);
+                char *hv_key = hv_iterkey(entry, &keylen);
                 SV *val_sv = hv_iterval(hv, entry);
-                JSValue jsval = sv_to_jsvalue(aTHX_ pqjs, val_sv);
-                JS_SetPropertyStr(pqjs->ctx, obj, key, jsval);
+                JSValue jsval = sv_to_jsvalue_impl(aTHX_ pqjs, val_sv, seen);
+                JS_SetPropertyStr(pqjs->ctx, obj, hv_key, jsval);
             }
             return obj;
         }
@@ -203,6 +230,13 @@ static JSValue sv_to_jsvalue(pTHX_ perl_qjs_s *pqjs, SV *sv) {
     }
 
     return JS_UNDEFINED;
+}
+
+static JSValue sv_to_jsvalue(pTHX_ perl_qjs_s *pqjs, SV *sv) {
+    HV *seen = newHV();
+    JSValue result = sv_to_jsvalue_impl(aTHX_ pqjs, sv, seen);
+    SvREFCNT_dec((SV*)seen);
+    return result;
 }
 
 /* Helper: Convert JSValue to Perl SV (with cycle detection) */
@@ -247,11 +281,12 @@ static SV* jsvalue_to_sv_impl(pTHX_ perl_qjs_s *pqjs, JSValue val, HV *seen) {
             /* Check for cycles */
             char key[32];
             snprintf(key, sizeof(key), "%p", JS_VALUE_GET_PTR(val));
-            if (hv_exists(seen, key, strlen(key))) {
-                /* Cycle detected, return placeholder */
-                return &PL_sv_undef;
+
+            SV **cached = hv_fetch(seen, key, strlen(key), 0);
+            if (cached && *cached) {
+                /* Cycle detected, return reference to existing structure */
+                return SvREFCNT_inc(*cached);
             }
-            (void)hv_store(seen, key, strlen(key), &PL_sv_yes, 0);
 
             /* Check if it's an array */
             if (JS_IsArray(pqjs->ctx, val)) {
@@ -262,6 +297,10 @@ static SV* jsvalue_to_sv_impl(pTHX_ perl_qjs_s *pqjs, JSValue val, HV *seen) {
 
                 AV *av = newAV();
                 av_extend(av, len - 1);
+                SV *ref = newRV_noinc((SV*)av);
+
+                /* Store reference in seen hash BEFORE recursing */
+                (void)hv_store(seen, key, strlen(key), SvREFCNT_inc(ref), 0);
 
                 for (uint32_t i = 0; i < len; i++) {
                     JSValue elem = JS_GetPropertyUint32(pqjs->ctx, val, i);
@@ -271,11 +310,16 @@ static SV* jsvalue_to_sv_impl(pTHX_ perl_qjs_s *pqjs, JSValue val, HV *seen) {
                     JS_FreeValue(pqjs->ctx, elem);
                 }
 
-                return newRV_noinc((SV*)av);
+                return ref;
             }
 
             /* Regular object */
             HV *hv = newHV();
+            SV *ref = newRV_noinc((SV*)hv);
+
+            /* Store reference in seen hash BEFORE recursing */
+            (void)hv_store(seen, key, strlen(key), SvREFCNT_inc(ref), 0);
+
             JSPropertyEnum *props;
             uint32_t prop_count;
 
@@ -283,14 +327,14 @@ static SV* jsvalue_to_sv_impl(pTHX_ perl_qjs_s *pqjs, JSValue val, HV *seen) {
                 for (uint32_t i = 0; i < prop_count; i++) {
                     JSValue key_val = JS_AtomToString(pqjs->ctx, props[i].atom);
                     size_t key_len;
-                    const char *key = JS_ToCStringLen(pqjs->ctx, &key_len, key_val);
+                    const char *key_str = JS_ToCStringLen(pqjs->ctx, &key_len, key_val);
 
                     JSValue prop_val = JS_GetProperty(pqjs->ctx, val, props[i].atom);
                     SV *sv = jsvalue_to_sv_impl(aTHX_ pqjs, prop_val, seen);
                     /* hv_store takes ownership of the SV */
-                    (void)hv_store(hv, key, key_len, sv, 0);
+                    (void)hv_store(hv, key_str, key_len, sv, 0);
 
-                    JS_FreeCString(pqjs->ctx, key);
+                    JS_FreeCString(pqjs->ctx, key_str);
                     JS_FreeValue(pqjs->ctx, key_val);
                     JS_FreeValue(pqjs->ctx, prop_val);
                     JS_FreeAtom(pqjs->ctx, props[i].atom);
@@ -298,7 +342,7 @@ static SV* jsvalue_to_sv_impl(pTHX_ perl_qjs_s *pqjs, JSValue val, HV *seen) {
                 js_free(pqjs->ctx, props);
             }
 
-            return newRV_noinc((SV*)hv);
+            return ref;
         }
 
         default:
@@ -309,6 +353,7 @@ static SV* jsvalue_to_sv_impl(pTHX_ perl_qjs_s *pqjs, JSValue val, HV *seen) {
 static SV* jsvalue_to_sv(pTHX_ perl_qjs_s *pqjs, JSValue val) {
     HV *seen = newHV();
     SV *result = jsvalue_to_sv_impl(aTHX_ pqjs, val, seen);
+    /* The hash destruction will automatically handle the stored SVs */
     SvREFCNT_dec((SV*)seen);
     return result;
 }
