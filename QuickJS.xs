@@ -23,6 +23,18 @@
 #define DUK_TYPE_POINTER    8
 #define DUK_TYPE_LIGHTFUNC  9
 
+#define QJS_THROW_MARKER "__QJS_THROW__"
+
+typedef struct perl_callback_data {
+    SV *cb;
+    JSValue func;
+    int return_count;
+    int nargs;
+    struct perl_callback_data *next;
+} perl_callback_data;
+
+typedef struct qjs_jsfunc_wrap qjs_jsfunc_wrap;
+
 /* Main context structure */
 typedef struct {
     JSContext *ctx;
@@ -35,6 +47,14 @@ typedef struct {
     int stack_capacity;
     HV *callbacks;  /* Store Perl callbacks */
     JSValue current_function;  /* Currently executing function */
+    JSValue current_this;
+    int exception_thrown;
+    int callback_depth;
+    perl_callback_data *callback_data;
+    qjs_jsfunc_wrap *jsfunc_wrappers;
+    perl_callback_data **callback_index;
+    int callback_index_len;
+    int callback_index_cap;
 } perl_qjs_s;
 
 /* Helper: Get context from SV */
@@ -73,19 +93,461 @@ static int normalize_index(pTHX_ perl_qjs_s *pqjs, int idx) {
     return idx;
 }
 
+static char *normalize_function_string(const char *str, size_t len, size_t *out_len) {
+    char *buf;
+    size_t j = 0;
+    int in_space = 0;
+
+    Newx(buf, len + 1, char);
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)str[i];
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f' || c == '\v') {
+            if (!in_space) {
+                buf[j++] = ' ';
+                in_space = 1;
+            }
+        } else {
+            buf[j++] = (char)c;
+            in_space = 0;
+        }
+    }
+    if (j > 0 && buf[j - 1] == ' ') {
+        j--;
+    }
+    if (j > 0 && buf[0] == ' ') {
+        memmove(buf, buf + 1, j - 1);
+        j--;
+    }
+    buf[j] = '\0';
+    if (out_len) {
+        *out_len = j;
+    }
+    return buf;
+}
+
+static char *replace_all(const char *str, size_t len, const char *from, const char *to, size_t *out_len) {
+    const char *p = str;
+    size_t from_len = strlen(from);
+    size_t to_len = strlen(to);
+    size_t count = 0;
+
+    while ((p = strstr(p, from)) != NULL) {
+        count++;
+        p += from_len;
+    }
+
+    if (!count) {
+        return NULL;
+    }
+
+    size_t new_len = len + count * (to_len - from_len);
+    char *out;
+    Newx(out, new_len + 1, char);
+
+    const char *src = str;
+    char *dst = out;
+    while ((p = strstr(src, from)) != NULL) {
+        size_t chunk = (size_t)(p - src);
+        memcpy(dst, src, chunk);
+        dst += chunk;
+        memcpy(dst, to, to_len);
+        dst += to_len;
+        src = p + from_len;
+    }
+    size_t rest = len - (size_t)(src - str);
+    memcpy(dst, src, rest);
+    dst += rest;
+    *dst = '\0';
+
+    if (out_len) {
+        *out_len = new_len;
+    }
+    return out;
+}
+
+static char *normalize_error_string(const char *str, size_t len, size_t *out_len) {
+    size_t tmp_len = len;
+    char *tmp = replace_all(str, len, "not a function", "not callable", &tmp_len);
+    const char *mid = tmp ? tmp : str;
+    size_t mid_len = tmp ? tmp_len : len;
+
+    size_t out_len_local = mid_len;
+    char *out = replace_all(mid, mid_len, " is not defined", " undefined", &out_len_local);
+
+    if (tmp && out) {
+        Safefree(tmp);
+    }
+
+    if (out) {
+        if (out_len) {
+            *out_len = out_len_local;
+        }
+        return out;
+    }
+
+    if (tmp) {
+        if (out_len) {
+            *out_len = tmp_len;
+        }
+        return tmp;
+    }
+
+    return NULL;
+}
+
+static char *qjs_copy_string(const char *str, size_t len) {
+    char *buf;
+    Newx(buf, len + 1, char);
+    memcpy(buf, str, len);
+    buf[len] = '\0';
+    return buf;
+}
+
+static int qjs_is_pointer_obj(pTHX_ perl_qjs_s *pqjs, JSValueConst val) {
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT) {
+        return 0;
+    }
+    JSAtom atom_val = JS_NewAtom(pqjs->ctx, "__qjs_pointer_value");
+    JSAtom atom_obj = JS_NewAtom(pqjs->ctx, "__qjs_pointer_object");
+    int has_val = JS_HasProperty(pqjs->ctx, val, atom_val);
+    int has_obj = JS_HasProperty(pqjs->ctx, val, atom_obj);
+    JS_FreeAtom(pqjs->ctx, atom_val);
+    JS_FreeAtom(pqjs->ctx, atom_obj);
+    return (has_val > 0 || has_obj > 0);
+}
+
+static void *qjs_get_pointer(pTHX_ perl_qjs_s *pqjs, JSValueConst val) {
+    if (!qjs_is_pointer_obj(aTHX_ pqjs, val)) {
+        return NULL;
+    }
+    JSValue v = JS_GetPropertyStr(pqjs->ctx, val, "__qjs_pointer_value");
+    if (!JS_IsException(v) && !JS_IsUndefined(v)) {
+        int64_t i = 0;
+        JS_ToInt64(pqjs->ctx, &i, v);
+        JS_FreeValue(pqjs->ctx, v);
+        return (void *)i;
+    }
+    JS_FreeValue(pqjs->ctx, v);
+
+    JSValue o = JS_GetPropertyStr(pqjs->ctx, val, "__qjs_pointer_object");
+    if (!JS_IsException(o) && !JS_IsUndefined(o)) {
+        void *ptr = JS_VALUE_GET_PTR(o);
+        JS_FreeValue(pqjs->ctx, o);
+        return ptr;
+    }
+    JS_FreeValue(pqjs->ctx, o);
+    return NULL;
+}
+
+static int qjs_is_buffer_obj(pTHX_ perl_qjs_s *pqjs, JSValueConst val) {
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT) {
+        return 0;
+    }
+    size_t len;
+    if (JS_GetArrayBuffer(pqjs->ctx, &len, val)) {
+        return 1;
+    }
+    JSValue buf = JS_GetTypedArrayBuffer(pqjs->ctx, val, NULL, NULL, NULL);
+    if (JS_IsException(buf)) {
+        JSValue exc = JS_GetException(pqjs->ctx);
+        JS_FreeValue(pqjs->ctx, exc);
+        return 0;
+    }
+    JS_FreeValue(pqjs->ctx, buf);
+    return 1;
+}
+
+/* Forward declaration for type helper used in qjs_type_name */
+static int jsvalue_get_type(pTHX_ perl_qjs_s *pqjs, JSValue val);
+
+static const char *qjs_type_name(pTHX_ perl_qjs_s *pqjs, JSValue val, int is_none) {
+    if (is_none) {
+        return "none";
+    }
+    int type = jsvalue_get_type(aTHX_ pqjs, val);
+    switch (type) {
+        case DUK_TYPE_UNDEFINED: return "undefined";
+        case DUK_TYPE_NULL: return "null";
+        case DUK_TYPE_BOOLEAN: return "boolean";
+        case DUK_TYPE_NUMBER: return "number";
+        case DUK_TYPE_STRING: return "string";
+        case DUK_TYPE_OBJECT: return "object";
+        case DUK_TYPE_BUFFER: return "buffer";
+        case DUK_TYPE_POINTER: return "pointer";
+        case DUK_TYPE_LIGHTFUNC: return "lightfunc";
+        default: return "none";
+    }
+}
+
+static char *qjs_to_cstring(pTHX_ perl_qjs_s *pqjs, JSValueConst val, size_t *out_len, int safe, int normalize_func) {
+    size_t len = 0;
+    const char *str = JS_ToCStringLen(pqjs->ctx, &len, val);
+    if (!str) {
+        if (!safe) {
+            return NULL;
+        }
+        JSValue exc = JS_GetException(pqjs->ctx);
+        str = JS_ToCStringLen(pqjs->ctx, &len, exc);
+        if (!str) {
+            JS_FreeValue(pqjs->ctx, exc);
+            return qjs_copy_string("Error", 5);
+        }
+        char *out = qjs_copy_string(str, len);
+        JS_FreeCString(pqjs->ctx, str);
+        JS_FreeValue(pqjs->ctx, exc);
+        if (out_len) {
+            *out_len = len;
+        }
+        char *norm = normalize_error_string(out, len, out_len);
+        if (norm) {
+            Safefree(out);
+            out = norm;
+        }
+        return out;
+    }
+
+    if (normalize_func && JS_IsFunction(pqjs->ctx, val)) {
+        char *out = normalize_function_string(str, len, out_len);
+        JS_FreeCString(pqjs->ctx, str);
+        return out;
+    }
+
+    char *out = qjs_copy_string(str, len);
+    JS_FreeCString(pqjs->ctx, str);
+    if (out_len) {
+        *out_len = len;
+    }
+    if (JS_IsError(pqjs->ctx, val)) {
+        char *norm = normalize_error_string(out, len, out_len);
+        if (norm) {
+            Safefree(out);
+            out = norm;
+        }
+    }
+    return out;
+}
+
+static void qjs_adjust_stack_rets(pTHX_ perl_qjs_s *pqjs, int base, int ret_count) {
+    int top = pqjs->stack_size;
+    int total = top - base;
+    if (ret_count < 0) {
+        ret_count = 0;
+    }
+    if (ret_count > total) {
+        ret_count = total;
+    }
+    if (ret_count < total) {
+        int src_start = top - ret_count;
+        if (ret_count > 0 && src_start != base) {
+            for (int i = 0; i < ret_count; i++) {
+                pqjs->stack[base + i] = pqjs->stack[src_start + i];
+            }
+        }
+        for (int i = base; i < top - ret_count; i++) {
+            JS_FreeValue(pqjs->ctx, pqjs->stack[i]);
+        }
+    }
+    pqjs->stack_size = base + ret_count;
+}
+
+static void qjs_throw_type_error(pTHX_ perl_qjs_s *pqjs, const char *msg) {
+    JS_ThrowTypeError(pqjs->ctx, "%s", msg);
+    pqjs->exception_thrown = 1;
+    croak(QJS_THROW_MARKER);
+}
+
+static JSValue qjs_throw_error(JSContext *ctx, const char *msg) {
+    JSValue err = JS_NewError(ctx);
+    if (JS_IsException(err)) {
+        return err;
+    }
+    JS_DefinePropertyValueStr(
+        ctx,
+        err,
+        "message",
+        JS_NewString(ctx, msg),
+        JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE
+    );
+    return JS_Throw(ctx, err);
+}
+
+static JSValue qjs_duktape_pointer(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    dTHX;
+    (void)this_val;
+    perl_qjs_s *pqjs = (perl_qjs_s*) JS_GetContextOpaque(ctx);
+    if (argc > 0) {
+        JSValueConst arg = argv[0];
+        if (qjs_is_pointer_obj(aTHX_ pqjs, arg)) {
+            return JS_DupValue(ctx, arg);
+        }
+        if (JS_VALUE_GET_TAG(arg) == JS_TAG_OBJECT) {
+            JSValue obj = JS_NewObject(ctx);
+            JS_DefinePropertyValueStr(ctx, obj, "__qjs_pointer_object",
+                                      JS_DupValue(ctx, arg),
+                                      JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+            return obj;
+        }
+    }
+
+    int64_t i = 0;
+    if (argc > 0) {
+        JS_ToInt64(ctx, &i, argv[0]);
+    }
+    JSValue obj = JS_NewObject(ctx);
+    JS_DefinePropertyValueStr(ctx, obj, "__qjs_pointer_value",
+                              JS_NewInt64(ctx, i),
+                              JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+    return obj;
+}
+
+static int register_callback_data(pTHX_ perl_qjs_s *pqjs, perl_callback_data *cb_data) {
+    if (pqjs->callback_index_len >= pqjs->callback_index_cap) {
+        int new_cap = pqjs->callback_index_cap ? pqjs->callback_index_cap * 2 : 8;
+        if (pqjs->callback_index) {
+            Renew(pqjs->callback_index, new_cap, perl_callback_data *);
+        } else {
+            Newxz(pqjs->callback_index, new_cap, perl_callback_data *);
+        }
+        pqjs->callback_index_cap = new_cap;
+    }
+    int id = pqjs->callback_index_len++;
+    pqjs->callback_index[id] = cb_data;
+    return id;
+}
+
 /* Helper: Convert JSValue to Perl SV */
 static SV* jsvalue_to_sv(pTHX_ perl_qjs_s *pqjs, JSValue val);
 
 /* Forward declaration for sv_to_jsvalue */
 static JSValue sv_to_jsvalue(pTHX_ perl_qjs_s *pqjs, SV *sv);
 
-/* Callback handler for Perl functions called from JavaScript */
-static JSValue perl_callback_handler(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
+struct qjs_jsfunc_wrap {
+    perl_qjs_s *pqjs;
+    JSValue func;
+    struct qjs_jsfunc_wrap *next;
+};
+
+static int qjs_jsfunc_wrap_free(pTHX_ SV *sv, MAGIC *mg) {
+    qjs_jsfunc_wrap *wrap = (qjs_jsfunc_wrap*)mg->mg_ptr;
+    (void)sv;
+    if (wrap) {
+        if (wrap->pqjs) {
+            qjs_jsfunc_wrap **cur = &wrap->pqjs->jsfunc_wrappers;
+            while (*cur) {
+                if (*cur == wrap) {
+                    *cur = wrap->next;
+                    break;
+                }
+                cur = &(*cur)->next;
+            }
+            JS_FreeValue(wrap->pqjs->ctx, wrap->func);
+        }
+        Safefree(wrap);
+    }
+    return 0;
+}
+
+static MGVTBL qjs_jsfunc_wrap_vtbl = {
+    0, 0, 0, 0, qjs_jsfunc_wrap_free, 0, 0, 0
+};
+
+static XS(qjs_jsfunc_call) {
+    dXSARGS;
+    qjs_jsfunc_wrap *wrap = (qjs_jsfunc_wrap*)CvXSUBANY(cv).any_ptr;
+    if (!wrap || !wrap->pqjs) {
+        croak("Invalid JavaScript function wrapper");
+    }
+    perl_qjs_s *pqjs = wrap->pqjs;
+    JSContext *ctx = pqjs->ctx;
+
+    int argc = (int)items;
+    JSValue *args = NULL;
+    if (argc > 0) {
+        Newxz(args, argc, JSValue);
+        for (int i = 0; i < argc; i++) {
+            args[i] = sv_to_jsvalue(aTHX_ pqjs, ST(i));
+        }
+    }
+
+    JSValue this_val = JS_UNDEFINED;
+    if (!JS_IsUndefined(pqjs->current_this)) {
+        this_val = pqjs->current_this;
+    }
+
+    JSValue result = JS_Call(ctx, wrap->func, this_val, argc, args);
+
+    if (args) {
+        for (int i = 0; i < argc; i++) {
+            JS_FreeValue(ctx, args[i]);
+        }
+        Safefree(args);
+    }
+
+    if (JS_IsException(result)) {
+        JSValue exc = JS_GetException(ctx);
+        if (pqjs->callback_depth > 0) {
+            JS_Throw(ctx, exc);
+            pqjs->exception_thrown = 1;
+            croak(QJS_THROW_MARKER);
+        } else {
+            size_t len = 0;
+            char *msg = qjs_to_cstring(aTHX_ pqjs, exc, &len, 1, 0);
+            JS_FreeValue(ctx, exc);
+            if (!msg) {
+                croak("JavaScript exception");
+            }
+            croak("%s", msg);
+        }
+    }
+
+    SV *ret = jsvalue_to_sv(aTHX_ pqjs, result);
+    JS_FreeValue(ctx, result);
+    ST(0) = sv_2mortal(ret);
+    XSRETURN(1);
+}
+
+static SV *qjs_wrap_js_function(pTHX_ perl_qjs_s *pqjs, JSValueConst func) {
+    qjs_jsfunc_wrap *wrap;
+    Newxz(wrap, 1, qjs_jsfunc_wrap);
+    wrap->pqjs = pqjs;
+    wrap->func = JS_DupValue(pqjs->ctx, func);
+    wrap->next = pqjs->jsfunc_wrappers;
+    pqjs->jsfunc_wrappers = wrap;
+
+    CV *cv = newXS(NULL, qjs_jsfunc_call, __FILE__);
+    CvXSUBANY(cv).any_ptr = wrap;
+    sv_magicext((SV *)cv, NULL, PERL_MAGIC_ext, &qjs_jsfunc_wrap_vtbl,
+                (char *)wrap, 0);
+
+    return newRV_noinc((SV *)cv);
+}
+
+static JSValue perl_callback_dispatch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, perl_callback_data *cb_data) {
     dTHX;
     perl_qjs_s *pqjs = (perl_qjs_s*) JS_GetContextOpaque(ctx);
+    SV *cb_sv = cb_data ? cb_data->cb : NULL;
+    if (!cb_sv) {
+        return JS_ThrowInternalError(ctx, "Missing Perl callback");
+    }
 
-    /* Extract the SV pointer from func_data[0] */
-    SV *cb_sv = (SV*) JS_VALUE_GET_PTR(func_data[0]);
+    JSValue prev_function = pqjs->current_function;
+    JSValue prev_this = pqjs->current_this;
+    if (!JS_IsUndefined(cb_data->func)) {
+        pqjs->current_function = JS_DupValue(ctx, cb_data->func);
+    } else {
+        pqjs->current_function = JS_UNDEFINED;
+    }
+    pqjs->current_this = JS_DupValue(ctx, this_val);
+
+    int base = pqjs->stack_size;
+    for (int i = 0; i < argc; i++) {
+        stack_push(aTHX_ pqjs, JS_DupValue(ctx, argv[i]));
+    }
+    if (cb_data->nargs >= 0 && argc < cb_data->nargs) {
+        for (int i = argc; i < cb_data->nargs; i++) {
+            stack_push(aTHX_ pqjs, JS_UNDEFINED);
+        }
+    }
 
     /* Convert JS arguments to Perl SVs */
     dSP;
@@ -100,18 +562,70 @@ static JSValue perl_callback_handler(JSContext *ctx, JSValueConst this_val, int 
     PUTBACK;
 
     /* Call the Perl function */
+    pqjs->callback_depth++;
     int count = call_sv(cb_sv, G_SCALAR | G_EVAL);
 
     SPAGAIN;
 
     JSValue result = JS_UNDEFINED;
-    if (SvTRUE(ERRSV)) {
+    int ret_count = 0;
+    int have_ret = 0;
+    int threw = pqjs->exception_thrown;
+    if (threw) {
+        pqjs->exception_thrown = 0;
+        sv_setsv(ERRSV, &PL_sv_undef);
+        result = JS_EXCEPTION;
+    } else if (SvTRUE(ERRSV)) {
         /* Error occurred */
-        result = JS_ThrowInternalError(ctx, "%s", SvPV_nolen(ERRSV));
+        result = qjs_throw_error(ctx, SvPV_nolen(ERRSV));
     } else if (count > 0) {
         /* Convert return value to JS */
         SV *ret = POPs;
-        result = sv_to_jsvalue(aTHX_ pqjs, ret);
+        if (cb_data->return_count) {
+            ret_count = SvOK(ret) ? (int)SvIV(ret) : 0;
+            have_ret = 1;
+        } else {
+            result = sv_to_jsvalue(aTHX_ pqjs, ret);
+        }
+    }
+
+    if (cb_data->return_count && !SvTRUE(ERRSV) && !threw) {
+        if (!have_ret) {
+            ret_count = 0;
+        }
+        if (ret_count < 0) {
+            if (pqjs->stack_size > base) {
+                JSValue exc = pqjs->stack[pqjs->stack_size - 1];
+                result = JS_Throw(ctx, JS_DupValue(ctx, exc));
+            } else {
+                result = JS_ThrowInternalError(ctx, "Callback error");
+            }
+        } else if (ret_count == 0) {
+            result = JS_UNDEFINED;
+        } else if (pqjs->stack_size >= base + ret_count) {
+            JSValue ret_val = pqjs->stack[pqjs->stack_size - 1];
+            result = JS_DupValue(ctx, ret_val);
+        } else {
+            result = JS_UNDEFINED;
+        }
+    }
+
+    while (pqjs->stack_size > base) {
+        JS_FreeValue(ctx, pqjs->stack[--pqjs->stack_size]);
+    }
+
+    if (!JS_IsUndefined(pqjs->current_this)) {
+        JS_FreeValue(ctx, pqjs->current_this);
+    }
+    pqjs->current_this = prev_this;
+
+    if (!JS_IsUndefined(pqjs->current_function)) {
+        JS_FreeValue(ctx, pqjs->current_function);
+    }
+    pqjs->current_function = prev_function;
+
+    if (pqjs->callback_depth > 0) {
+        pqjs->callback_depth--;
     }
 
     PUTBACK;
@@ -119,6 +633,30 @@ static JSValue perl_callback_handler(JSContext *ctx, JSValueConst this_val, int 
     LEAVE;
 
     return result;
+}
+
+/* Callback handler for Perl functions called from JavaScript */
+static JSValue perl_callback_handler(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
+    dTHX;
+    (void)magic;
+    perl_callback_data *cb_data = (perl_callback_data*) JS_VALUE_GET_PTR(func_data[0]);
+    if (!cb_data || !cb_data->cb) {
+        return JS_ThrowInternalError(ctx, "Missing Perl callback");
+    }
+    return perl_callback_dispatch(ctx, this_val, argc, argv, cb_data);
+}
+
+static JSValue perl_callback_handler_magic(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic) {
+    dTHX;
+    perl_qjs_s *pqjs = (perl_qjs_s*) JS_GetContextOpaque(ctx);
+    if (!pqjs || magic < 0 || magic >= pqjs->callback_index_len) {
+        return JS_ThrowInternalError(ctx, "Missing Perl callback");
+    }
+    perl_callback_data *cb_data = pqjs->callback_index[magic];
+    if (!cb_data || !cb_data->cb) {
+        return JS_ThrowInternalError(ctx, "Missing Perl callback");
+    }
+    return perl_callback_dispatch(ctx, this_val, argc, argv, cb_data);
 }
 
 /* Helper: Convert Perl SV to JSValue (with cycle detection) */
@@ -137,6 +675,67 @@ static JSValue sv_to_jsvalue_impl(pTHX_ perl_qjs_s *pqjs, SV *sv, HV *seen) {
             int val = SvIV(rv);
             if (val == 0 || val == 1) {
                 return JS_NewBool(pqjs->ctx, val);
+            }
+        }
+
+        if (SvOBJECT(rv)) {
+            if (sv_derived_from(sv, "QuickJS::NULL")) {
+                return JS_NULL;
+            }
+
+            if (sv_derived_from(sv, "QuickJS::Pointer")) {
+                void *ptr = (void *)SvIV(rv);
+                JSValue obj = JS_NewObject(pqjs->ctx);
+                JS_DefinePropertyValueStr(
+                    pqjs->ctx,
+                    obj,
+                    "__qjs_pointer_value",
+                    JS_NewInt64(pqjs->ctx, (int64_t)ptr),
+                    JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE
+                );
+                return obj;
+            }
+
+            if (sv_derived_from(sv, "QuickJS::Buffer")) {
+                STRLEN len = 0;
+                const char *bytes = NULL;
+                if (SvOK(rv)) {
+                    bytes = SvPVbyte(rv, len);
+                }
+
+                const uint8_t *data = bytes ? (const uint8_t *)bytes : (const uint8_t *)"";
+                JSValue buf = JS_NewArrayBufferCopy(pqjs->ctx, data, len);
+                if (JS_IsException(buf)) {
+                    return JS_UNDEFINED;
+                }
+
+                JSValue global = JS_GetGlobalObject(pqjs->ctx);
+                JSValue ctor = JS_GetPropertyStr(pqjs->ctx, global, "Uint8Array");
+                JSValue arg = JS_DupValue(pqjs->ctx, buf);
+                JSValue typed = JS_CallConstructor(pqjs->ctx, ctor, 1, &arg);
+                JS_FreeValue(pqjs->ctx, arg);
+                JS_FreeValue(pqjs->ctx, ctor);
+                JS_FreeValue(pqjs->ctx, global);
+
+                if (JS_IsException(typed)) {
+                    JSValue exc = JS_GetException(pqjs->ctx);
+                    JS_FreeValue(pqjs->ctx, exc);
+                    JS_FreeValue(pqjs->ctx, buf);
+                    return JS_UNDEFINED;
+                }
+                JS_FreeValue(pqjs->ctx, buf);
+                return typed;
+            }
+
+            if (sv_derived_from(sv, "QuickJS::Object")) {
+                if (SvTYPE(rv) == SVt_PVHV) {
+                    SV **sv_heapptr = hv_fetch((HV *)rv, "heapptr", 7, 0);
+                    if (sv_heapptr && SvOK(*sv_heapptr)) {
+                        void *ptr = INT2PTR(void *, SvIV(*sv_heapptr));
+                        JSValue obj = JS_MKPTR(JS_TAG_OBJECT, ptr);
+                        return JS_DupValue(pqjs->ctx, obj);
+                    }
+                }
             }
         }
 
@@ -206,9 +805,26 @@ static JSValue sv_to_jsvalue_impl(pTHX_ perl_qjs_s *pqjs, SV *sv, HV *seen) {
             (void)hv_store(pqjs->callbacks, key, strlen(key), SvREFCNT_inc(sv), 0);
 
             /* Create JS function that calls back to Perl */
-            /* Store the SV pointer in func_data so callback can access it */
-            JSValue func_data = JS_MKPTR(JS_TAG_INT, (void*)sv);
-            return JS_NewCFunctionData(pqjs->ctx, perl_callback_handler, 0, 0, 1, &func_data);
+            perl_callback_data *cb_data;
+            Newxz(cb_data, 1, perl_callback_data);
+            cb_data->cb = sv;
+            cb_data->func = JS_UNDEFINED;
+            cb_data->return_count = 0;
+            cb_data->nargs = -1;
+            cb_data->next = pqjs->callback_data;
+            pqjs->callback_data = cb_data;
+
+            int id = register_callback_data(aTHX_ pqjs, cb_data);
+            JSValue func = JS_NewCFunctionMagic(
+                pqjs->ctx,
+                perl_callback_handler_magic,
+                "",
+                0,
+                JS_CFUNC_constructor_or_func_magic,
+                id
+            );
+            cb_data->func = JS_DupValue(pqjs->ctx, func);
+            return func;
         }
     }
 
@@ -249,8 +865,11 @@ static SV* jsvalue_to_sv_impl(pTHX_ perl_qjs_s *pqjs, JSValue val, HV *seen) {
         case JS_TAG_UNDEFINED:
             return &PL_sv_undef;
 
-        case JS_TAG_NULL:
-            return &PL_sv_undef;
+        case JS_TAG_NULL: {
+            SV *sv = newSVpv("", 0);
+            SV *rv = newRV_noinc(sv);
+            return sv_bless(rv, gv_stashpv("QuickJS::NULL", GV_ADD));
+        }
 
         case JS_TAG_BOOL: {
             int bval = JS_VALUE_GET_BOOL(val);
@@ -278,6 +897,43 @@ static SV* jsvalue_to_sv_impl(pTHX_ perl_qjs_s *pqjs, JSValue val, HV *seen) {
         }
 
         case JS_TAG_OBJECT: {
+            if (JS_IsFunction(pqjs->ctx, val)) {
+                return qjs_wrap_js_function(aTHX_ pqjs, val);
+            }
+
+            if (qjs_is_pointer_obj(aTHX_ pqjs, val)) {
+                void *ptr = qjs_get_pointer(aTHX_ pqjs, val);
+                SV *sv = newSViv(PTR2IV(ptr));
+                SV *rv = newRV_noinc(sv);
+                return sv_bless(rv, gv_stashpv("QuickJS::Pointer", GV_ADD));
+            }
+
+            if (qjs_is_buffer_obj(aTHX_ pqjs, val)) {
+                size_t sz = 0;
+                uint8_t *ptr = JS_GetArrayBuffer(pqjs->ctx, &sz, val);
+                if (!ptr) {
+                    size_t offset = 0;
+                    size_t length = 0;
+                    size_t bpe = 0;
+                    JSValue buf = JS_GetTypedArrayBuffer(pqjs->ctx, val, &offset, &length, &bpe);
+                    if (JS_IsException(buf)) {
+                        JSValue exc = JS_GetException(pqjs->ctx);
+                        JS_FreeValue(pqjs->ctx, exc);
+                        return &PL_sv_undef;
+                    }
+                    ptr = JS_GetArrayBuffer(pqjs->ctx, &sz, buf);
+                    sz = length * bpe;
+                    if (ptr) {
+                        ptr += offset;
+                    }
+                    JS_FreeValue(pqjs->ctx, buf);
+                }
+                if (!ptr) {
+                    return &PL_sv_undef;
+                }
+                return newSVpvn((const char *)ptr, sz);
+            }
+
             /* Check for cycles */
             char key[32];
             snprintf(key, sizeof(key), "%p", JS_VALUE_GET_PTR(val));
@@ -369,7 +1025,14 @@ static int jsvalue_get_type(pTHX_ perl_qjs_s *pqjs, JSValue val) {
         case JS_TAG_INT:
         case JS_TAG_FLOAT64: return DUK_TYPE_NUMBER;
         case JS_TAG_STRING: return DUK_TYPE_STRING;
-        case JS_TAG_OBJECT: return DUK_TYPE_OBJECT;
+        case JS_TAG_OBJECT:
+            if (qjs_is_pointer_obj(aTHX_ pqjs, val)) {
+                return DUK_TYPE_POINTER;
+            }
+            if (qjs_is_buffer_obj(aTHX_ pqjs, val)) {
+                return DUK_TYPE_BUFFER;
+            }
+            return DUK_TYPE_OBJECT;
         default: return DUK_TYPE_NONE;
     }
 }
@@ -412,9 +1075,28 @@ perl_qjs_new(classname, max_memory, timeout)
         pqjs->stack_capacity = 0;
         pqjs->callbacks = newHV();
         pqjs->current_function = JS_UNDEFINED;
+        pqjs->current_this = JS_UNDEFINED;
+        pqjs->exception_thrown = 0;
+        pqjs->callback_depth = 0;
+        pqjs->callback_data = NULL;
+        pqjs->jsfunc_wrappers = NULL;
+        pqjs->callback_index = NULL;
+        pqjs->callback_index_len = 0;
+        pqjs->callback_index_cap = 0;
 
         /* Set context opaque so callbacks can find pqjs */
         JS_SetContextOpaque(pqjs->ctx, pqjs);
+
+        JSValue global = JS_GetGlobalObject(pqjs->ctx);
+        JSValue duktape = JS_NewObject(pqjs->ctx);
+        if (!JS_IsException(duktape)) {
+            JSValue ptr_func = JS_NewCFunction(pqjs->ctx, qjs_duktape_pointer, "Pointer", 1);
+            JS_SetPropertyStr(pqjs->ctx, duktape, "Pointer", ptr_func);
+            JS_SetPropertyStr(pqjs->ctx, global, "Duktape", duktape);
+        } else {
+            JS_FreeValue(pqjs->ctx, duktape);
+        }
+        JS_FreeValue(pqjs->ctx, global);
 
         SV *obj = newSV(0);
         sv_setiv(obj, PTR2IV(pqjs));
@@ -435,6 +1117,43 @@ DESTROY(self)
             }
             Safefree(pqjs->stack);
         }
+
+        if (!JS_IsUndefined(pqjs->current_function)) {
+            JS_FreeValue(pqjs->ctx, pqjs->current_function);
+        }
+
+        if (!JS_IsUndefined(pqjs->current_this)) {
+            JS_FreeValue(pqjs->ctx, pqjs->current_this);
+        }
+
+        perl_callback_data *cb_data = pqjs->callback_data;
+        while (cb_data) {
+            perl_callback_data *next = cb_data->next;
+            if (!JS_IsUndefined(cb_data->func)) {
+                JS_FreeValue(pqjs->ctx, cb_data->func);
+            }
+            Safefree(cb_data);
+            cb_data = next;
+        }
+
+        qjs_jsfunc_wrap *wrap = pqjs->jsfunc_wrappers;
+        while (wrap) {
+            qjs_jsfunc_wrap *next = wrap->next;
+            if (wrap->pqjs) {
+                JS_FreeValue(pqjs->ctx, wrap->func);
+                wrap->func = JS_UNDEFINED;
+                wrap->pqjs = NULL;
+            }
+            wrap = next;
+        }
+        pqjs->jsfunc_wrappers = NULL;
+
+        if (pqjs->callback_index) {
+            Safefree(pqjs->callback_index);
+        }
+        pqjs->callback_index = NULL;
+        pqjs->callback_index_len = 0;
+        pqjs->callback_index_cap = 0;
 
         /* Free callbacks */
         if (pqjs->callbacks) {
@@ -546,11 +1265,27 @@ push_c_function(self, cb, nargs)
         (void)hv_store(pqjs->callbacks, key, strlen(key), SvREFCNT_inc(cb), 0);
 
         /* Create JS function - simple version with just callback pointer */
-        JSValue func_data = JS_MKPTR(JS_TAG_INT, (void*)cb);
-        JSValue func = JS_NewCFunctionData(pqjs->ctx, perl_callback_handler, nargs, 0, 1, &func_data);
+        perl_callback_data *cb_data;
+        Newxz(cb_data, 1, perl_callback_data);
+        cb_data->cb = cb;
+        cb_data->func = JS_UNDEFINED;
+        cb_data->return_count = 1;
+        cb_data->nargs = nargs;
+        cb_data->next = pqjs->callback_data;
+        pqjs->callback_data = cb_data;
 
-        /* Store the function so it can be pushed later with push_current_function */
-        pqjs->current_function = JS_DupValue(pqjs->ctx, func);
+        int id = register_callback_data(aTHX_ pqjs, cb_data);
+        int length = (nargs < 0) ? 0 : nargs;
+        JSValue func = JS_NewCFunctionMagic(
+            pqjs->ctx,
+            perl_callback_handler_magic,
+            "",
+            length,
+            JS_CFUNC_constructor_or_func_magic,
+            id
+        );
+
+        cb_data->func = JS_DupValue(pqjs->ctx, func);
 
         stack_push(aTHX_ pqjs, func);
         RETVAL = pqjs->stack_size - 1;
@@ -608,6 +1343,28 @@ get_top(self)
     OUTPUT:
         RETVAL
 
+void
+set_top(self, idx)
+    SV *self
+    int idx
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        if (idx < 0) {
+            idx = pqjs->stack_size + idx;
+            if (idx < 0) {
+                idx = 0;
+            }
+        }
+        if (idx < pqjs->stack_size) {
+            while (pqjs->stack_size > idx) {
+                JS_FreeValue(pqjs->ctx, pqjs->stack[--pqjs->stack_size]);
+            }
+        } else if (idx > pqjs->stack_size) {
+            while (pqjs->stack_size < idx) {
+                stack_push(aTHX_ pqjs, JS_UNDEFINED);
+            }
+        }
+
 int
 get_type(self, idx)
     SV *self
@@ -626,9 +1383,16 @@ get_string(self, idx)
     CODE:
         perl_qjs_s *pqjs = get_qjs(aTHX_ self);
         JSValue val = stack_get(aTHX_ pqjs, idx);
-        RETVAL = JS_ToCString(pqjs->ctx, val);
+        size_t len = 0;
+        char *out = qjs_to_cstring(aTHX_ pqjs, val, &len, 0, 0);
+        if (!out) {
+            out = qjs_copy_string("", 0);
+        }
+        RETVAL = out;
     OUTPUT:
         RETVAL
+    CLEANUP:
+        Safefree(out);
 
 double
 get_number(self, idx)
@@ -670,6 +1434,68 @@ require_number(self, idx)
     OUTPUT:
         RETVAL
 
+const char *
+require_string(self, idx)
+    SV *self
+    int idx
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        int norm = normalize_index(aTHX_ pqjs, idx);
+        if (norm < 0 || norm >= pqjs->stack_size) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "string required, found none (stack index %d)", idx);
+            qjs_throw_type_error(aTHX_ pqjs, msg);
+        }
+        JSValue val = pqjs->stack[norm];
+        if (!JS_IsString(val)) {
+            const char *type = qjs_type_name(aTHX_ pqjs, val, 0);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "string required, found %s (stack index %d)", type, idx);
+            qjs_throw_type_error(aTHX_ pqjs, msg);
+        }
+        size_t len = 0;
+        char *out = qjs_to_cstring(aTHX_ pqjs, val, &len, 0, 0);
+        if (!out) {
+            out = qjs_copy_string("", 0);
+        }
+        RETVAL = out;
+    OUTPUT:
+        RETVAL
+    CLEANUP:
+        Safefree(out);
+
+const char *
+require_lstring(self, idx, out_len)
+    SV *self
+    int idx
+    size_t &out_len
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        int norm = normalize_index(aTHX_ pqjs, idx);
+        if (norm < 0 || norm >= pqjs->stack_size) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "string required, found none (stack index %d)", idx);
+            qjs_throw_type_error(aTHX_ pqjs, msg);
+        }
+        JSValue val = pqjs->stack[norm];
+        if (!JS_IsString(val)) {
+            const char *type = qjs_type_name(aTHX_ pqjs, val, 0);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "string required, found %s (stack index %d)", type, idx);
+            qjs_throw_type_error(aTHX_ pqjs, msg);
+        }
+        char *out = qjs_to_cstring(aTHX_ pqjs, val, &out_len, 0, 0);
+        if (!out) {
+            out = qjs_copy_string("", 0);
+            out_len = 0;
+        }
+        RETVAL = out;
+    OUTPUT:
+        RETVAL
+        out_len
+    CLEANUP:
+        Safefree(out);
+
 int
 get_int(self, idx)
     SV *self
@@ -684,6 +1510,30 @@ get_int(self, idx)
             JS_ToInt32(pqjs->ctx, &i, val);
             RETVAL = i;
         }
+    OUTPUT:
+        RETVAL
+
+int
+require_int(self, idx)
+    SV *self
+    int idx
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        int norm = normalize_index(aTHX_ pqjs, idx);
+        if (norm < 0 || norm >= pqjs->stack_size) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "int required, found none (stack index %d)", idx);
+            qjs_throw_type_error(aTHX_ pqjs, msg);
+        }
+        JSValue val = pqjs->stack[norm];
+        int32_t i = 0;
+        if (JS_ToInt32(pqjs->ctx, &i, val) < 0) {
+            const char *type = qjs_type_name(aTHX_ pqjs, val, 0);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "int required, found %s (stack index %d)", type, idx);
+            qjs_throw_type_error(aTHX_ pqjs, msg);
+        }
+        RETVAL = i;
     OUTPUT:
         RETVAL
 
@@ -810,10 +1660,16 @@ put_prop_string(self, idx, key)
         if (pqjs->stack_size < 1) {
             RETVAL = 0;
         } else {
+            int obj_idx = normalize_index(aTHX_ pqjs, idx);
             JSValue val = pqjs->stack[--pqjs->stack_size];
-            JSValue obj = stack_get(aTHX_ pqjs, idx);
-            int ret = JS_SetPropertyStr(pqjs->ctx, obj, key, val);
-            RETVAL = (ret >= 0);
+            if (obj_idx < 0 || obj_idx >= pqjs->stack_size) {
+                JS_FreeValue(pqjs->ctx, val);
+                RETVAL = 0;
+            } else {
+                JSValue obj = pqjs->stack[obj_idx];
+                int ret = JS_SetPropertyStr(pqjs->ctx, obj, key, val);
+                RETVAL = (ret >= 0);
+            }
         }
     OUTPUT:
         RETVAL
@@ -827,16 +1683,22 @@ put_prop(self, idx)
         if (pqjs->stack_size < 2) {
             RETVAL = 0;
         } else {
+            int obj_idx = normalize_index(aTHX_ pqjs, idx);
             JSValue val = pqjs->stack[--pqjs->stack_size];
             JSValue key = pqjs->stack[--pqjs->stack_size];
-            JSValue obj = stack_get(aTHX_ pqjs, idx);
+            if (obj_idx < 0 || obj_idx >= pqjs->stack_size) {
+                JS_FreeValue(pqjs->ctx, key);
+                JS_FreeValue(pqjs->ctx, val);
+                RETVAL = 0;
+            } else {
+                JSValue obj = pqjs->stack[obj_idx];
+                const char *key_str = JS_ToCString(pqjs->ctx, key);
+                int ret = JS_SetPropertyStr(pqjs->ctx, obj, key_str, val);
+                JS_FreeCString(pqjs->ctx, key_str);
+                JS_FreeValue(pqjs->ctx, key);
 
-            const char *key_str = JS_ToCString(pqjs->ctx, key);
-            int ret = JS_SetPropertyStr(pqjs->ctx, obj, key_str, val);
-            JS_FreeCString(pqjs->ctx, key_str);
-            JS_FreeValue(pqjs->ctx, key);
-
-            RETVAL = (ret >= 0);
+                RETVAL = (ret >= 0);
+            }
         }
     OUTPUT:
         RETVAL
@@ -851,10 +1713,16 @@ put_prop_index(self, obj_idx, arr_idx)
         if (pqjs->stack_size < 1) {
             RETVAL = 0;
         } else {
+            int norm_idx = normalize_index(aTHX_ pqjs, obj_idx);
             JSValue val = pqjs->stack[--pqjs->stack_size];
-            JSValue obj = stack_get(aTHX_ pqjs, obj_idx);
-            int ret = JS_SetPropertyUint32(pqjs->ctx, obj, arr_idx, val);
-            RETVAL = (ret >= 0);
+            if (norm_idx < 0 || norm_idx >= pqjs->stack_size) {
+                JS_FreeValue(pqjs->ctx, val);
+                RETVAL = 0;
+            } else {
+                JSValue obj = pqjs->stack[norm_idx];
+                int ret = JS_SetPropertyUint32(pqjs->ctx, obj, arr_idx, val);
+                RETVAL = (ret >= 0);
+            }
         }
     OUTPUT:
         RETVAL
@@ -882,15 +1750,21 @@ del_prop(self, idx)
         if (pqjs->stack_size < 1) {
             RETVAL = 0;
         } else {
+            int obj_idx = normalize_index(aTHX_ pqjs, idx);
             JSValue key = pqjs->stack[--pqjs->stack_size];
-            JSValue obj = stack_get(aTHX_ pqjs, idx);
+            if (obj_idx < 0 || obj_idx >= pqjs->stack_size) {
+                JS_FreeValue(pqjs->ctx, key);
+                RETVAL = 0;
+            } else {
+                JSValue obj = pqjs->stack[obj_idx];
 
-            JSAtom atom = JS_ValueToAtom(pqjs->ctx, key);
-            int ret = JS_DeleteProperty(pqjs->ctx, obj, atom, 0);
-            JS_FreeAtom(pqjs->ctx, atom);
-            JS_FreeValue(pqjs->ctx, key);
+                JSAtom atom = JS_ValueToAtom(pqjs->ctx, key);
+                int ret = JS_DeleteProperty(pqjs->ctx, obj, atom, 0);
+                JS_FreeAtom(pqjs->ctx, atom);
+                JS_FreeValue(pqjs->ctx, key);
 
-            RETVAL = (ret >= 0);
+                RETVAL = (ret >= 0);
+            }
         }
     OUTPUT:
         RETVAL
@@ -904,14 +1778,38 @@ eval_string(self, code)
         JSValue val = JS_Eval(pqjs->ctx, code, strlen(code), "<eval>", JS_EVAL_TYPE_GLOBAL);
 
         if (JS_IsException(val)) {
-            stack_push(aTHX_ pqjs, val);
-            RETVAL = -1;
+            JSValue exc = JS_GetException(pqjs->ctx);
+            JS_FreeValue(pqjs->ctx, val);
+            stack_push(aTHX_ pqjs, exc);
+            size_t len = 0;
+            char *msg = qjs_to_cstring(aTHX_ pqjs, exc, &len, 1, 1);
+            if (!msg) {
+                croak("JavaScript error");
+            }
+            croak("%s", msg);
         } else {
             stack_push(aTHX_ pqjs, val);
             RETVAL = 0;
         }
     OUTPUT:
         RETVAL
+
+void
+eval_string_noresult(self, code)
+    SV *self
+    const char *code
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        JSValue val = JS_Eval(pqjs->ctx, code, strlen(code), "<eval>", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(val)) {
+            JSValue exc = JS_GetException(pqjs->ctx);
+            JS_FreeValue(pqjs->ctx, val);
+            stack_push(aTHX_ pqjs, exc);
+            pqjs->exception_thrown = 1;
+            croak(QJS_THROW_MARKER);
+        } else {
+            JS_FreeValue(pqjs->ctx, val);
+        }
 
 int
 peval_string(self, code)
@@ -925,9 +1823,128 @@ peval_string(self, code)
             JSValue exc = JS_GetException(pqjs->ctx);
             JS_FreeValue(pqjs->ctx, val);
             stack_push(aTHX_ pqjs, exc);
+            RETVAL = 1;
+        } else {
+            stack_push(aTHX_ pqjs, val);
+            RETVAL = 0;
+        }
+    OUTPUT:
+        RETVAL
+
+int
+peval_string_noresult(self, code)
+    SV *self
+    const char *code
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        JSValue val = JS_Eval(pqjs->ctx, code, strlen(code), "<eval>", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(val)) {
+            JSValue exc = JS_GetException(pqjs->ctx);
+            JS_FreeValue(pqjs->ctx, val);
+            JS_FreeValue(pqjs->ctx, exc);
+            RETVAL = 1;
+        } else {
+            JS_FreeValue(pqjs->ctx, val);
+            RETVAL = 0;
+        }
+    OUTPUT:
+        RETVAL
+
+int
+eval_lstring(self, code, len)
+    SV *self
+    const char *code
+    size_t len
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        char *buf;
+        Newx(buf, len + 1, char);
+        memcpy(buf, code, len);
+        buf[len] = '\0';
+        JSValue val = JS_Eval(pqjs->ctx, buf, len, "<eval>", JS_EVAL_TYPE_GLOBAL);
+        Safefree(buf);
+
+        if (JS_IsException(val)) {
+            stack_push(aTHX_ pqjs, val);
             RETVAL = -1;
         } else {
             stack_push(aTHX_ pqjs, val);
+            RETVAL = 0;
+        }
+    OUTPUT:
+        RETVAL
+
+int
+peval_lstring(self, code, len)
+    SV *self
+    const char *code
+    size_t len
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        char *buf;
+        Newx(buf, len + 1, char);
+        memcpy(buf, code, len);
+        buf[len] = '\0';
+        JSValue val = JS_Eval(pqjs->ctx, buf, len, "<eval>", JS_EVAL_TYPE_GLOBAL);
+        Safefree(buf);
+
+        if (JS_IsException(val)) {
+            JSValue exc = JS_GetException(pqjs->ctx);
+            JS_FreeValue(pqjs->ctx, val);
+            stack_push(aTHX_ pqjs, exc);
+            RETVAL = 1;
+        } else {
+            stack_push(aTHX_ pqjs, val);
+            RETVAL = 0;
+        }
+    OUTPUT:
+        RETVAL
+
+void
+eval_lstring_noresult(self, code, len)
+    SV *self
+    const char *code
+    size_t len
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        char *buf;
+        Newx(buf, len + 1, char);
+        memcpy(buf, code, len);
+        buf[len] = '\0';
+        JSValue val = JS_Eval(pqjs->ctx, buf, len, "<eval>", JS_EVAL_TYPE_GLOBAL);
+        Safefree(buf);
+
+        if (JS_IsException(val)) {
+            JSValue exc = JS_GetException(pqjs->ctx);
+            JS_FreeValue(pqjs->ctx, val);
+            stack_push(aTHX_ pqjs, exc);
+            pqjs->exception_thrown = 1;
+            croak(QJS_THROW_MARKER);
+        } else {
+            JS_FreeValue(pqjs->ctx, val);
+        }
+
+int
+peval_lstring_noresult(self, code, len)
+    SV *self
+    const char *code
+    size_t len
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        char *buf;
+        Newx(buf, len + 1, char);
+        memcpy(buf, code, len);
+        buf[len] = '\0';
+        JSValue val = JS_Eval(pqjs->ctx, buf, len, "<eval>", JS_EVAL_TYPE_GLOBAL);
+        Safefree(buf);
+
+        if (JS_IsException(val)) {
+            JSValue exc = JS_GetException(pqjs->ctx);
+            JS_FreeValue(pqjs->ctx, val);
+            JS_FreeValue(pqjs->ctx, exc);
+            RETVAL = 1;
+        } else {
+            JS_FreeValue(pqjs->ctx, val);
             RETVAL = 0;
         }
     OUTPUT:
@@ -949,8 +1966,15 @@ eval(self)
             JS_FreeValue(pqjs->ctx, code_val);
 
             if (JS_IsException(result)) {
-                stack_push(aTHX_ pqjs, result);
-                RETVAL = -1;
+                JSValue exc = JS_GetException(pqjs->ctx);
+                JS_FreeValue(pqjs->ctx, result);
+                stack_push(aTHX_ pqjs, exc);
+                size_t len = 0;
+                char *msg = qjs_to_cstring(aTHX_ pqjs, exc, &len, 1, 1);
+                if (!msg) {
+                    croak("uncaught");
+                }
+                croak("uncaught %s", msg);
             } else {
                 stack_push(aTHX_ pqjs, result);
                 RETVAL = 0;
@@ -978,7 +2002,7 @@ peval(self)
                 JSValue exc = JS_GetException(pqjs->ctx);
                 JS_FreeValue(pqjs->ctx, result);
                 stack_push(aTHX_ pqjs, exc);
-                RETVAL = -1;
+                RETVAL = 1;
             } else {
                 stack_push(aTHX_ pqjs, result);
                 RETVAL = 0;
@@ -996,20 +2020,39 @@ call(self, nargs)
         if (pqjs->stack_size < nargs + 1) {
             RETVAL = -1;
         } else {
-            JSValue *args = &pqjs->stack[pqjs->stack_size - nargs];
-            JSValue func = pqjs->stack[pqjs->stack_size - nargs - 1];
+            int base = pqjs->stack_size - (nargs + 1);
+            JSValue func = JS_DupValue(pqjs->ctx, pqjs->stack[base]);
+            JSValue *args = NULL;
+            if (nargs > 0) {
+                Newxz(args, nargs, JSValue);
+                for (int i = 0; i < nargs; i++) {
+                    args[i] = JS_DupValue(pqjs->ctx, pqjs->stack[base + 1 + i]);
+                }
+            }
+
+            for (int i = 0; i < nargs + 1; i++) {
+                JS_FreeValue(pqjs->ctx, pqjs->stack[base + i]);
+            }
+            pqjs->stack_size = base;
 
             JSValue result = JS_Call(pqjs->ctx, func, JS_UNDEFINED, nargs, args);
 
-            /* Pop args and func */
-            pqjs->stack_size -= nargs + 1;
-            for (int i = 0; i <= nargs; i++) {
-                JS_FreeValue(pqjs->ctx, args[i - 1]);
+            JS_FreeValue(pqjs->ctx, func);
+            for (int i = 0; i < nargs; i++) {
+                JS_FreeValue(pqjs->ctx, args[i]);
             }
+            Safefree(args);
 
             if (JS_IsException(result)) {
-                stack_push(aTHX_ pqjs, result);
-                RETVAL = -1;
+                JSValue exc = JS_GetException(pqjs->ctx);
+                JS_FreeValue(pqjs->ctx, result);
+                stack_push(aTHX_ pqjs, exc);
+                size_t len = 0;
+                char *msg = qjs_to_cstring(aTHX_ pqjs, exc, &len, 1, 1);
+                if (!msg) {
+                    croak("uncaught");
+                }
+                croak("uncaught %s", msg);
             } else {
                 stack_push(aTHX_ pqjs, result);
                 RETVAL = 0;
@@ -1027,22 +2070,34 @@ pcall(self, nargs)
         if (pqjs->stack_size < nargs + 1) {
             RETVAL = -1;
         } else {
-            JSValue *args = &pqjs->stack[pqjs->stack_size - nargs];
-            JSValue func = pqjs->stack[pqjs->stack_size - nargs - 1];
+            int base = pqjs->stack_size - (nargs + 1);
+            JSValue func = JS_DupValue(pqjs->ctx, pqjs->stack[base]);
+            JSValue *args = NULL;
+            if (nargs > 0) {
+                Newxz(args, nargs, JSValue);
+                for (int i = 0; i < nargs; i++) {
+                    args[i] = JS_DupValue(pqjs->ctx, pqjs->stack[base + 1 + i]);
+                }
+            }
+
+            for (int i = 0; i < nargs + 1; i++) {
+                JS_FreeValue(pqjs->ctx, pqjs->stack[base + i]);
+            }
+            pqjs->stack_size = base;
 
             JSValue result = JS_Call(pqjs->ctx, func, JS_UNDEFINED, nargs, args);
 
-            /* Pop args and func */
-            pqjs->stack_size -= nargs + 1;
-            for (int i = 0; i <= nargs; i++) {
-                JS_FreeValue(pqjs->ctx, args[i - 1]);
+            JS_FreeValue(pqjs->ctx, func);
+            for (int i = 0; i < nargs; i++) {
+                JS_FreeValue(pqjs->ctx, args[i]);
             }
+            Safefree(args);
 
             if (JS_IsException(result)) {
                 JSValue exc = JS_GetException(pqjs->ctx);
                 JS_FreeValue(pqjs->ctx, result);
                 stack_push(aTHX_ pqjs, exc);
-                RETVAL = -1;
+                RETVAL = 1;
             } else {
                 stack_push(aTHX_ pqjs, result);
                 RETVAL = 0;
@@ -1060,17 +2115,30 @@ call_method(self, nargs)
         if (pqjs->stack_size < nargs + 2) {
             RETVAL = -1;
         } else {
-            JSValue *args = &pqjs->stack[pqjs->stack_size - nargs];
-            JSValue method = pqjs->stack[pqjs->stack_size - nargs - 1];
-            JSValue obj = pqjs->stack[pqjs->stack_size - nargs - 2];
+            int base = pqjs->stack_size - (nargs + 2);
+            JSValue obj = JS_DupValue(pqjs->ctx, pqjs->stack[base]);
+            JSValue method = JS_DupValue(pqjs->ctx, pqjs->stack[base + 1]);
+            JSValue *args = NULL;
+            if (nargs > 0) {
+                Newxz(args, nargs, JSValue);
+                for (int i = 0; i < nargs; i++) {
+                    args[i] = JS_DupValue(pqjs->ctx, pqjs->stack[base + 2 + i]);
+                }
+            }
+
+            for (int i = 0; i < nargs + 2; i++) {
+                JS_FreeValue(pqjs->ctx, pqjs->stack[base + i]);
+            }
+            pqjs->stack_size = base;
 
             JSValue result = JS_Call(pqjs->ctx, method, obj, nargs, args);
 
-            /* Pop args, method and obj */
-            pqjs->stack_size -= nargs + 2;
-            for (int i = 0; i < nargs + 2; i++) {
-                JS_FreeValue(pqjs->ctx, pqjs->stack[pqjs->stack_size + i]);
+            JS_FreeValue(pqjs->ctx, method);
+            JS_FreeValue(pqjs->ctx, obj);
+            for (int i = 0; i < nargs; i++) {
+                JS_FreeValue(pqjs->ctx, args[i]);
             }
+            Safefree(args);
 
             if (JS_IsException(result)) {
                 stack_push(aTHX_ pqjs, result);
@@ -1092,23 +2160,36 @@ pcall_method(self, nargs)
         if (pqjs->stack_size < nargs + 2) {
             RETVAL = -1;
         } else {
-            JSValue *args = &pqjs->stack[pqjs->stack_size - nargs];
-            JSValue method = pqjs->stack[pqjs->stack_size - nargs - 1];
-            JSValue obj = pqjs->stack[pqjs->stack_size - nargs - 2];
+            int base = pqjs->stack_size - (nargs + 2);
+            JSValue obj = JS_DupValue(pqjs->ctx, pqjs->stack[base]);
+            JSValue method = JS_DupValue(pqjs->ctx, pqjs->stack[base + 1]);
+            JSValue *args = NULL;
+            if (nargs > 0) {
+                Newxz(args, nargs, JSValue);
+                for (int i = 0; i < nargs; i++) {
+                    args[i] = JS_DupValue(pqjs->ctx, pqjs->stack[base + 2 + i]);
+                }
+            }
+
+            for (int i = 0; i < nargs + 2; i++) {
+                JS_FreeValue(pqjs->ctx, pqjs->stack[base + i]);
+            }
+            pqjs->stack_size = base;
 
             JSValue result = JS_Call(pqjs->ctx, method, obj, nargs, args);
 
-            /* Pop args, method and obj */
-            pqjs->stack_size -= nargs + 2;
-            for (int i = 0; i < nargs + 2; i++) {
-                JS_FreeValue(pqjs->ctx, pqjs->stack[pqjs->stack_size + i]);
+            JS_FreeValue(pqjs->ctx, method);
+            JS_FreeValue(pqjs->ctx, obj);
+            for (int i = 0; i < nargs; i++) {
+                JS_FreeValue(pqjs->ctx, args[i]);
             }
+            Safefree(args);
 
             if (JS_IsException(result)) {
                 JSValue exc = JS_GetException(pqjs->ctx);
                 JS_FreeValue(pqjs->ctx, result);
                 stack_push(aTHX_ pqjs, exc);
-                RETVAL = -1;
+                RETVAL = 1;
             } else {
                 stack_push(aTHX_ pqjs, result);
                 RETVAL = 0;
@@ -1126,22 +2207,34 @@ pnew(self, nargs)
         if (pqjs->stack_size < nargs + 1) {
             RETVAL = -1;
         } else {
-            JSValue *args = &pqjs->stack[pqjs->stack_size - nargs];
-            JSValue constructor = pqjs->stack[pqjs->stack_size - nargs - 1];
+            int base = pqjs->stack_size - (nargs + 1);
+            JSValue constructor = JS_DupValue(pqjs->ctx, pqjs->stack[base]);
+            JSValue *args = NULL;
+            if (nargs > 0) {
+                Newxz(args, nargs, JSValue);
+                for (int i = 0; i < nargs; i++) {
+                    args[i] = JS_DupValue(pqjs->ctx, pqjs->stack[base + 1 + i]);
+                }
+            }
+
+            for (int i = 0; i < nargs + 1; i++) {
+                JS_FreeValue(pqjs->ctx, pqjs->stack[base + i]);
+            }
+            pqjs->stack_size = base;
 
             JSValue result = JS_CallConstructor(pqjs->ctx, constructor, nargs, args);
 
-            /* Pop args and constructor */
-            pqjs->stack_size -= nargs + 1;
-            for (int i = 0; i <= nargs; i++) {
-                JS_FreeValue(pqjs->ctx, args[i - 1]);
+            JS_FreeValue(pqjs->ctx, constructor);
+            for (int i = 0; i < nargs; i++) {
+                JS_FreeValue(pqjs->ctx, args[i]);
             }
+            Safefree(args);
 
             if (JS_IsException(result)) {
                 JSValue exc = JS_GetException(pqjs->ctx);
                 JS_FreeValue(pqjs->ctx, result);
                 stack_push(aTHX_ pqjs, exc);
-                RETVAL = -1;
+                RETVAL = 1;
             } else {
                 stack_push(aTHX_ pqjs, result);
                 RETVAL = 0;
@@ -1205,9 +2298,54 @@ safe_to_string(self, idx)
     CODE:
         perl_qjs_s *pqjs = get_qjs(aTHX_ self);
         JSValue val = stack_get(aTHX_ pqjs, idx);
-        RETVAL = JS_ToCString(pqjs->ctx, val);
+        size_t len = 0;
+        char *out = qjs_to_cstring(aTHX_ pqjs, val, &len, 1, 1);
+        if (!out) {
+            out = qjs_copy_string("", 0);
+        }
+        RETVAL = out;
     OUTPUT:
         RETVAL
+    CLEANUP:
+        Safefree(out);
+
+const char *
+to_string(self, idx)
+    SV *self
+    int idx
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        JSValue val = stack_get(aTHX_ pqjs, idx);
+        size_t len = 0;
+        char *out = qjs_to_cstring(aTHX_ pqjs, val, &len, 1, 1);
+        if (!out) {
+            out = qjs_copy_string("", 0);
+        }
+        RETVAL = out;
+    OUTPUT:
+        RETVAL
+    CLEANUP:
+        Safefree(out);
+
+const char *
+safe_to_lstring(self, idx, out_len)
+    SV *self
+    int idx
+    size_t &out_len
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        JSValue val = stack_get(aTHX_ pqjs, idx);
+        char *out = qjs_to_cstring(aTHX_ pqjs, val, &out_len, 1, 1);
+        if (!out) {
+            out = qjs_copy_string("", 0);
+            out_len = 0;
+        }
+        RETVAL = out;
+    OUTPUT:
+        RETVAL
+        out_len
+    CLEANUP:
+        Safefree(out);
 
 void *
 get_heapptr(self, idx)
@@ -1248,7 +2386,11 @@ push_this(self)
     SV *self
     CODE:
         perl_qjs_s *pqjs = get_qjs(aTHX_ self);
-        stack_push(aTHX_ pqjs, JS_UNDEFINED);
+        if (!JS_IsUndefined(pqjs->current_this)) {
+            stack_push(aTHX_ pqjs, JS_DupValue(pqjs->ctx, pqjs->current_this));
+        } else {
+            stack_push(aTHX_ pqjs, JS_UNDEFINED);
+        }
 
 void
 enum(self, idx, flags)
@@ -1256,7 +2398,31 @@ enum(self, idx, flags)
     int idx
     int flags
     CODE:
-        /* Not implemented yet */
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        JSValue obj = stack_get(aTHX_ pqjs, idx);
+        JSPropertyEnum *props;
+        uint32_t prop_count;
+        int gpn_flags = JS_GPN_STRING_MASK;
+
+        if (JS_GetOwnPropertyNames(pqjs->ctx, &props, &prop_count, obj, gpn_flags) != 0) {
+            stack_push(aTHX_ pqjs, JS_UNDEFINED);
+        } else {
+            JSValue arr = JS_NewArray(pqjs->ctx);
+            for (uint32_t i = 0; i < prop_count; i++) {
+                JSValue key = JS_AtomToString(pqjs->ctx, props[i].atom);
+                JS_SetPropertyUint32(pqjs->ctx, arr, i, key);
+                JS_FreeAtom(pqjs->ctx, props[i].atom);
+            }
+            js_free(pqjs->ctx, props);
+
+            JS_DefinePropertyValueStr(pqjs->ctx, arr, "__qjs_enum_index",
+                                      JS_NewInt32(pqjs->ctx, 0),
+                                      JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+            JS_DefinePropertyValueStr(pqjs->ctx, arr, "__qjs_enum_target",
+                                      JS_DupValue(pqjs->ctx, obj),
+                                      JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+            stack_push(aTHX_ pqjs, arr);
+        }
 
 int
 next(self, enum_idx, get_value)
@@ -1264,8 +2430,44 @@ next(self, enum_idx, get_value)
     int enum_idx
     int get_value
     CODE:
-        /* Not implemented yet */
-        RETVAL = 0;
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        JSValue enumer = stack_get(aTHX_ pqjs, enum_idx);
+        if (JS_VALUE_GET_TAG(enumer) != JS_TAG_OBJECT) {
+            RETVAL = 0;
+        } else {
+            JSValue idx_val = JS_GetPropertyStr(pqjs->ctx, enumer, "__qjs_enum_index");
+            JSValue len_val = JS_GetPropertyStr(pqjs->ctx, enumer, "length");
+            uint32_t idx = 0;
+            uint32_t len = 0;
+            JS_ToUint32(pqjs->ctx, &idx, idx_val);
+            JS_ToUint32(pqjs->ctx, &len, len_val);
+            JS_FreeValue(pqjs->ctx, idx_val);
+            JS_FreeValue(pqjs->ctx, len_val);
+
+            if (idx >= len) {
+                RETVAL = 0;
+            } else {
+                JSValue key = JS_GetPropertyUint32(pqjs->ctx, enumer, idx);
+                JS_DefinePropertyValueStr(pqjs->ctx, enumer, "__qjs_enum_index",
+                                          JS_NewInt32(pqjs->ctx, idx + 1),
+                                          JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+                stack_push(aTHX_ pqjs, key);
+                if (get_value) {
+                    JSValue target = JS_GetPropertyStr(pqjs->ctx, enumer, "__qjs_enum_target");
+                    JSValue val = JS_UNDEFINED;
+                    if (!JS_IsException(target)) {
+                        JSAtom atom = JS_ValueToAtom(pqjs->ctx, key);
+                        if (atom != JS_ATOM_NULL) {
+                            val = JS_GetProperty(pqjs->ctx, target, atom);
+                            JS_FreeAtom(pqjs->ctx, atom);
+                        }
+                    }
+                    JS_FreeValue(pqjs->ctx, target);
+                    stack_push(aTHX_ pqjs, val);
+                }
+                RETVAL = 1;
+            }
+        }
     OUTPUT:
         RETVAL
 
@@ -1283,9 +2485,26 @@ push_fixed_buffer(self, size)
     CODE:
         perl_qjs_s *pqjs = get_qjs(aTHX_ self);
         JSValue buf = JS_NewArrayBuffer(pqjs->ctx, NULL, size, NULL, NULL, 0);
-        stack_push(aTHX_ pqjs, buf);
         size_t psize;
         RETVAL = JS_GetArrayBuffer(pqjs->ctx, &psize, buf);
+
+        JSValue global = JS_GetGlobalObject(pqjs->ctx);
+        JSValue ctor = JS_GetPropertyStr(pqjs->ctx, global, "Uint8Array");
+        JSValue arg = JS_DupValue(pqjs->ctx, buf);
+        JSValue typed = JS_CallConstructor(pqjs->ctx, ctor, 1, &arg);
+        JS_FreeValue(pqjs->ctx, arg);
+        JS_FreeValue(pqjs->ctx, ctor);
+        JS_FreeValue(pqjs->ctx, global);
+        JS_FreeValue(pqjs->ctx, buf);
+
+        if (JS_IsException(typed)) {
+            JSValue exc = JS_GetException(pqjs->ctx);
+            JS_FreeValue(pqjs->ctx, exc);
+            typed = JS_NewArrayBuffer(pqjs->ctx, NULL, size, NULL, NULL, 0);
+            RETVAL = JS_GetArrayBuffer(pqjs->ctx, &psize, typed);
+        }
+
+        stack_push(aTHX_ pqjs, typed);
     OUTPUT:
         RETVAL
 
@@ -1298,6 +2517,29 @@ get_buffer_data(self, idx, out_size)
         perl_qjs_s *pqjs = get_qjs(aTHX_ self);
         JSValue val = stack_get(aTHX_ pqjs, idx);
         RETVAL = JS_GetArrayBuffer(pqjs->ctx, &out_size, val);
+        if (!RETVAL) {
+            size_t offset = 0;
+            size_t length = 0;
+            size_t bpe = 0;
+            JSValue buf = JS_GetTypedArrayBuffer(pqjs->ctx, val, &offset, &length, &bpe);
+            if (JS_IsException(buf)) {
+                JSValue exc = JS_GetException(pqjs->ctx);
+                JS_FreeValue(pqjs->ctx, exc);
+                out_size = 0;
+                RETVAL = NULL;
+            } else {
+                size_t buf_size = 0;
+                uint8_t *base = JS_GetArrayBuffer(pqjs->ctx, &buf_size, buf);
+                if (base) {
+                    RETVAL = base + offset;
+                    out_size = length * bpe;
+                } else {
+                    RETVAL = NULL;
+                    out_size = 0;
+                }
+                JS_FreeValue(pqjs->ctx, buf);
+            }
+        }
     OUTPUT:
         RETVAL
         out_size
@@ -1308,8 +2550,11 @@ push_pointer(self, ptr)
     void *ptr
     CODE:
         perl_qjs_s *pqjs = get_qjs(aTHX_ self);
-        /* QuickJS doesn't have native pointer type, use integer */
-        stack_push(aTHX_ pqjs, JS_NewInt64(pqjs->ctx, (int64_t)ptr));
+        JSValue obj = JS_NewObject(pqjs->ctx);
+        JS_DefinePropertyValueStr(pqjs->ctx, obj, "__qjs_pointer_value",
+                                  JS_NewInt64(pqjs->ctx, (int64_t)ptr),
+                                  JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+        stack_push(aTHX_ pqjs, obj);
 
 void *
 get_pointer(self, idx)
@@ -1318,9 +2563,36 @@ get_pointer(self, idx)
     CODE:
         perl_qjs_s *pqjs = get_qjs(aTHX_ self);
         JSValue val = stack_get(aTHX_ pqjs, idx);
-        int64_t i;
-        JS_ToInt64(pqjs->ctx, &i, val);
-        RETVAL = (void*)i;
+        void *ptr = qjs_get_pointer(aTHX_ pqjs, val);
+        if (!ptr) {
+            int64_t i = 0;
+            JS_ToInt64(pqjs->ctx, &i, val);
+            ptr = (void *)i;
+        }
+        RETVAL = ptr;
+    OUTPUT:
+        RETVAL
+
+void *
+require_pointer(self, idx)
+    SV *self
+    int idx
+    CODE:
+        perl_qjs_s *pqjs = get_qjs(aTHX_ self);
+        int norm = normalize_index(aTHX_ pqjs, idx);
+        if (norm < 0 || norm >= pqjs->stack_size) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "pointer required, found none (stack index %d)", idx);
+            qjs_throw_type_error(aTHX_ pqjs, msg);
+        }
+        JSValue val = pqjs->stack[norm];
+        if (!qjs_is_pointer_obj(aTHX_ pqjs, val)) {
+            const char *type = qjs_type_name(aTHX_ pqjs, val, 0);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "pointer required, found %s (stack index %d)", type, idx);
+            qjs_throw_type_error(aTHX_ pqjs, msg);
+        }
+        RETVAL = qjs_get_pointer(aTHX_ pqjs, val);
     OUTPUT:
         RETVAL
 
@@ -1382,15 +2654,34 @@ perl_push_c_function(self, callback, nargs)
     SV *callback
     int nargs
     CODE:
-        /* Store callback for later */
         perl_qjs_s *pqjs = get_qjs(aTHX_ self);
         char key[32];
         snprintf(key, sizeof(key), "%p", (void*)callback);
         /* hv_store takes ownership, so we increment refcount */
         (void)hv_store(pqjs->callbacks, key, strlen(key), SvREFCNT_inc(callback), 0);
 
-        /* Push placeholder function */
-        stack_push(aTHX_ pqjs, JS_NewObject(pqjs->ctx));
+        perl_callback_data *cb_data;
+        Newxz(cb_data, 1, perl_callback_data);
+        cb_data->cb = callback;
+        cb_data->func = JS_UNDEFINED;
+        cb_data->return_count = 1;
+        cb_data->nargs = nargs;
+        cb_data->next = pqjs->callback_data;
+        pqjs->callback_data = cb_data;
+
+        int id = register_callback_data(aTHX_ pqjs, cb_data);
+        int length = (nargs < 0) ? 0 : nargs;
+        JSValue func = JS_NewCFunctionMagic(
+            pqjs->ctx,
+            perl_callback_handler_magic,
+            "",
+            length,
+            JS_CFUNC_constructor_or_func_magic,
+            id
+        );
+        cb_data->func = JS_DupValue(pqjs->ctx, func);
+
+        stack_push(aTHX_ pqjs, func);
 
 void
 free_perl_duk(self)
@@ -1493,4 +2784,6 @@ throw(self)
         if (pqjs->stack_size > 0) {
             JSValue exc = pqjs->stack[--pqjs->stack_size];
             JS_Throw(pqjs->ctx, exc);
+            pqjs->exception_thrown = 1;
+            croak(QJS_THROW_MARKER);
         }
